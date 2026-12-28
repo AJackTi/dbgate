@@ -8,6 +8,7 @@ const { driverBase, getLogger, extractErrorLogData } = require('dbgate-tools');
 const requireEngineDriver = require('./requireEngineDriver');
 const { isSupportedConnection, resolveConnection, readMessages } = require('./rustSidecar');
 const { getRustSidecarPath } = require('./rustSidecarPath');
+const rustCopyFormats = require('./rustCopyFormats');
 
 const logger = getLogger('rustCopy');
 
@@ -28,12 +29,14 @@ const isDelimiter = value => value == null || (/^[\x01-\x7f]$/.test(value) && !/
 const isPropertyName = name => _.isString(name) && !/[.[\]]/.test(name);
 
 const isSupportedReader = {
+  ...rustCopyFormats.isSupportedReader,
   query: ({ connection, systemConnection }) => _.isPlainObject(connection) && !systemConnection,
   jsonl: isUtf8,
   csv: options => isUtf8(options) && isDelimiter(options.delimiter),
 };
 
 const isSupportedWriter = {
+  ...rustCopyFormats.isSupportedWriter,
   jsonl: isUtf8,
   json: options => isUtf8(options) && (!options.keyField || isPropertyName(options.keyField)),
   sql: isUtf8,
@@ -144,6 +147,8 @@ function getSidecarWriter(options) {
     }
     case 'jsonl':
       return { type: 'jsonl', fileName: options.fileName, header: !!options.header };
+    case 'xml':
+      return _.pick(options, ['type', 'fileName', 'itemElementName', 'rootElementName']);
     default:
       return _.pick(options, ['type', 'fileName', 'jsonStyle', 'keyField', 'rootField']);
   }
@@ -198,7 +203,7 @@ function createCopyError({ error, invalidJson }) {
 }
 
 /** @returns {Promise<boolean>} false when it has to be done by the JS implementation, nothing was written yet */
-function runCopyProcess(message, { prepare, onProgress }) {
+function runCopyProcess(message, { prepare, onProgress, onResult }) {
   return new Promise((resolve, reject) => {
     const child = spawn(getRustSidecarPath(), ['copyProcess'], {
       stdio: ['pipe', 'pipe', 'inherit'],
@@ -239,10 +244,21 @@ function runCopyProcess(message, { prepare, onProgress }) {
         case 'copyProgress':
           onProgress(message);
           break;
+        case 'copyResult':
+          try {
+            onResult(message.result);
+          } catch (err) {
+            reject(err);
+          }
+          break;
         case 'copyFinished':
           resolve(true);
           break;
         case 'copyError':
+          if (message.invalidJsonDocument != null) {
+            // always fails, but not immediately
+            resolve(rustCopyFormats.checkJsonDocument(message.invalidJsonDocument));
+          }
           reject(createCopyError(message));
           break;
       }
@@ -268,6 +284,7 @@ async function runNativeCopy(input, output, { columns, reporter }) {
     // key of the object can be undefined
     if (writer.jsonStyle == 'object') return false;
   }
+  if (writer.type == 'xlsx' && !rustCopyFormats.canRepeatReader(reader)) return false;
 
   /** @type {any} */
   let sidecarReader = _.pick(reader, ['type', 'fileName', 'delimiter', 'limitRows']);
@@ -277,10 +294,14 @@ async function runNativeCopy(input, output, { columns, reporter }) {
     if (!connection) return false;
     sidecarReader = { type: 'query', sql: reader.sql, structure: reader.structure, connection };
   }
+  if (rustCopyFormats.isSupportedReader[reader.type]) {
+    sidecarReader = await rustCopyFormats.getFormatReader(reader);
+    if (!sidecarReader) return false;
+  }
   /** @type {any} */
   let sidecarWriter;
   /** @type {(header: any) => Promise<any>} */
-  let prepare = async header => prepareSqlScript(writer, header);
+  let prepare = writer.prepare ?? (async header => prepareSqlScript(writer, header));
   const { writable } = writer;
   if (writable) {
     const connection = await resolveCopyConnection(writer);
@@ -305,11 +326,14 @@ async function runNativeCopy(input, output, { columns, reporter }) {
   };
   const isFinished = await runCopyProcess(
     { reader: sidecarReader, writer: sidecarWriter, columns },
-    { prepare, onProgress }
+    { prepare, onProgress, onResult: writer.onResult }
   );
   if (isFinished) {
     reporter?.finish();
     writable?.rowsReporter.finish();
+  } else {
+    // rows will be counted again
+    reporter?.add(-readRows);
   }
   return isFinished;
 }

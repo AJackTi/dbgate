@@ -4,6 +4,8 @@ const { getLogger } = global.DBGATE_PACKAGES['dbgate-tools'];
 
 const logger = getLogger('xmlWriter');
 
+let dbgateApi;
+
 function escapeXml(value) {
   return value.replace(/[<>&'"]/g, function (c) {
     switch (c) {
@@ -75,12 +77,20 @@ class StringifyStream extends stream.Transform {
 
 async function writer({ fileName, encoding = 'utf-8', itemElementName, rootElementName }) {
   logger.info(`DBGM-00144 Writing file ${fileName}`);
-  const stringify = new StringifyStream({ itemElementName, rootElementName });
-  const fileStream = fs.createWriteStream(fileName, encoding);
-  return [stringify, fileStream];
-  // stringify.pipe(fileStream);
-  // stringify['finisher'] = fileStream;
-  // return stringify;
+  const createStreams = () => [
+    new StringifyStream({ itemElementName, rootElementName }),
+    fs.createWriteStream(fileName, encoding),
+  ];
+  // not available in older versions of the API
+  if (!dbgateApi?.nativeCopyWriter) return createStreams();
+  return dbgateApi.nativeCopyWriter(
+    { type: 'xml', fileName, encoding, itemElementName, rootElementName },
+    createStreams
+  );
 }
+
+writer.initialize = (dbgateEnv) => {
+  dbgateApi = dbgateEnv.dbgateApi;
+};
 
 module.exports = writer;

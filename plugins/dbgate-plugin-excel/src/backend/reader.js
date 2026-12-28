@@ -3,13 +3,15 @@ const stream = require('stream');
 const _ = require('lodash');
 
 const loadedWorkbooks = {};
+// more sheets can be read from one file
+const downloadedFiles = {};
 let dbgateApi;
 
 async function loadWorkbook(fileName) {
   let workbook = loadedWorkbooks[fileName];
   if (workbook) return workbook;
   console.log(`Loading excel ${fileName}`);
-  const downloadedFile = await dbgateApi.download(fileName);
+  const downloadedFile = await (downloadedFiles[fileName] ?? dbgateApi.download(fileName));
   workbook = xlsx.readFile(downloadedFile);
   loadedWorkbooks[fileName] = workbook;
   return workbook;
@@ -24,6 +26,23 @@ async function waitForDrain(stream) {
 }
 
 async function reader({ fileName, sheetName, skipHeaderRows, limitRows = undefined }) {
+  const createStream = () => createJsStream({ fileName, sheetName, skipHeaderRows, limitRows });
+  // not available in older versions of the API
+  if (!dbgateApi.nativeCopyReader || loadedWorkbooks[fileName]) return createStream();
+
+  downloadedFiles[fileName] ??= dbgateApi.download(fileName);
+  const skipRows = parseInt(skipHeaderRows);
+  const options = {
+    type: 'xlsx',
+    fileName: await downloadedFiles[fileName],
+    sheetName,
+    skipHeaderRows: skipRows > 0 ? skipRows : 0,
+    limitRows,
+  };
+  return dbgateApi.nativeCopyReader(options, createStream);
+}
+
+async function createJsStream({ fileName, sheetName, skipHeaderRows, limitRows }) {
   const pass = new stream.PassThrough({
     objectMode: true,
     highWaterMark: 100,
