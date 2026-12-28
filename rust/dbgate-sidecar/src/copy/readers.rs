@@ -44,24 +44,47 @@ impl Batch {
 }
 
 /// Error means that the writer has failed.
-struct Output {
+pub struct Output {
     sender: SyncSender<Message>,
-    batch: Batch,
+    pub batch: Batch,
+    has_sent_rows: bool,
+    /// Messages waiting until the whole source is read, when it can be still refused
+    held: Option<Vec<Message>>,
 }
 
-type OutputResult = Result<(), CopyError>;
+pub type OutputResult = Result<(), CopyError>;
 
 impl Output {
     fn send(&mut self, message: Message) -> OutputResult {
+        if let Some(held) = &mut self.held {
+            held.push(message);
+            return Ok(());
+        }
+        self.has_sent_rows |= matches!(message, Message::Rows(_));
         self.sender.send(message).map_err(|_| CopyError::Stopped)
     }
 
-    fn header(&mut self, header: Map<String, Value>) -> OutputResult {
+    pub fn header(&mut self, header: Map<String, Value>) -> OutputResult {
         self.send(Message::Header(header))
     }
 
+    /// Source can be left to the JS implementation. A header with columns must not be sent before.
+    pub fn can_be_refused(&self) -> bool {
+        !self.has_sent_rows
+    }
+
+    /// Nothing is sent until `release`.
+    pub fn hold(&mut self) {
+        self.held = Some(vec![]);
+    }
+
+    pub fn release(&mut self) -> OutputResult {
+        let held = self.held.take().unwrap_or_default();
+        held.into_iter().try_for_each(|x| self.send(x))
+    }
+
     /// Row was appended to the batch data.
-    fn finish_row(&mut self) -> OutputResult {
+    pub fn finish_row(&mut self) -> OutputResult {
         self.batch.ends.push(self.batch.data.len());
         if self.batch.data.len() >= BATCH_SIZE {
             return self.flush();
@@ -69,7 +92,7 @@ impl Output {
         Ok(())
     }
 
-    fn flush(&mut self) -> OutputResult {
+    pub fn flush(&mut self) -> OutputResult {
         if self.batch.ends.is_empty() {
             return Ok(());
         }
@@ -82,7 +105,7 @@ impl Output {
     }
 }
 
-fn stream_header() -> Map<String, Value> {
+pub fn stream_header() -> Map<String, Value> {
     let mut header = Map::new();
     header.insert("__isStreamHeader".into(), json!(true));
     header
@@ -104,6 +127,12 @@ pub enum Reader {
         has_header: bool,
         limit_rows: Option<u64>,
     },
+    Format(Box<dyn FormatReader>),
+}
+
+/// Reader of a file format from `formats`
+pub trait FormatReader: Send {
+    fn read(self: Box<Self>, output: &mut Output) -> OutputResult;
 }
 
 impl Reader {
@@ -111,6 +140,8 @@ impl Reader {
         let mut output = Output {
             sender,
             batch: Batch::default(),
+            has_sent_rows: false,
+            held: None,
         };
         let res = match self {
             Reader::Query {
@@ -134,7 +165,11 @@ impl Reader {
                     &mut output,
                 )
             }
+            Reader::Format(reader) => reader.read(&mut output),
         };
+        if matches!(res, Err(CopyError::Unsupported(_))) {
+            output.batch = Batch::default();
+        }
         // rows read before the error are written
         let _ = output.flush().and_then(|()| {
             output.send(match res {
@@ -236,7 +271,7 @@ fn read_query(
 }
 
 /// Lines separated by any of \r\n, \n, \r. Returns false at the end of the file.
-fn read_line(
+pub fn read_line(
     input: &mut impl BufRead,
     line: &mut Vec<u8>,
     skip_line_feed: &mut bool,

@@ -9,7 +9,9 @@ publish = false
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crc32fast = "1"
 encoding_rs = "0.8.44"
+flate2 = "1"
 fallible-iterator = "0.2"
 postgres-protocol = "0.6"
 regex-lite = "0.1.9"
