@@ -20,6 +20,7 @@
     "appId": "org.dbgate",
     "productName": "DbGate",
     "asarUnpack": "**/*.node",
+    "publish": null,
     "extraResources": [
       {
         "from": "rust-sidecar/${os}-${arch}",
@@ -32,13 +33,6 @@
       "hardenedRuntime": true,
       "entitlements": "entitlements.mac.plist",
       "entitlementsInherit": "entitlements.mac.plist",
-      "publish": [
-        {
-          "provider": "github",
-          "owner": "dbgate",
-          "repo": "dbgate"
-        }
-      ],
       "target": {
         "target": "default",
         "arch": [
@@ -65,24 +59,13 @@
       ],
       "icon": "icons/",
       "category": "Development",
-      "synopsis": "Database manager for SQL Server, MySQL, PostgreSQL, MongoDB and SQLite",
-      "publish": [
-        {
-          "provider": "github",
-          "owner": "dbgate",
-          "repo": "dbgate"
-        }
-      ]
+      "synopsis": "Database manager for SQL Server, MySQL, PostgreSQL, MongoDB and SQLite"
     },
     "appImage": {
       "license": "./LICENSE",
       "category": "Development"
     },
     "snap": {
-      "publish": [
-        "github",
-        "snapStore"
-      ],
       "environment": {
         "ELECTRON_SNAP": "true"
       }
@@ -104,14 +87,7 @@
           ]
         }
       ],
-      "icon": "icon.ico",
-      "publish": [
-        {
-          "provider": "github",
-          "owner": "dbgate",
-          "repo": "dbgate"
-        }
-      ]
+      "icon": "icon.ico"
     },
     "files": [
       "packages",

@@ -22,9 +22,9 @@ DBGATE_RUST_SIDECAR=1 yarn --cwd .. start:api
 
 ## Distribution
 
-Docker images and the desktop app contain the binary, but it is switched off. `DBGATE_RUST_SIDECAR` can be:
+Docker images and the desktop app contain the binary. It is used by default only in the desktop app. `DBGATE_RUST_SIDECAR` can be:
 
-- empty, `0` or `false`: only the Node processes are used (default)
+- empty, `0` or `false`: only the Node processes are used (default outside of the desktop app)
 - `1` or `true`: distributed binary (`rust/target/release` in development)
 - path to another binary
 
@@ -33,6 +33,9 @@ path.
 
 `yarn build:sidecar:docker` and `yarn build:sidecar:app` build the binaries (for the app, only for the current system). Linux
 targets need `pip install -r rust/build-requirements.txt`. The version of Rust is in `rust-toolchain.toml`.
+
+Installers of the desktop app are built by `.github/workflows/desktop-unsigned.yaml`. They are not signed and never look for
+updates, because `publish` is not set in `app/package.json`.
 
 ## How it works
 
