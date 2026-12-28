@@ -53,7 +53,11 @@ async function runJob(id, job) {
   // error thrown in a stream crashes the script, it is not reported by copyStream
   const crashed = new Promise((resolve, reject) => {
     process.removeAllListeners('uncaughtException');
-    process.on('uncaughtException', err => reject(Object.assign(err, { isCrash: true })));
+    process.on('uncaughtException', err => {
+      // Oracle driver disconnects abandoned connections after garbage collection, their sockets are already closed here
+      if (err.stack.includes('NetworkSession.disconnect')) return;
+      reject(Object.assign(err, { isCrash: true }));
+    });
   });
   crashed.catch(() => {});
   try {
