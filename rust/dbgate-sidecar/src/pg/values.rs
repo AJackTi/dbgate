@@ -6,7 +6,10 @@
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
 use serde_json::{json, Map, Value};
 
-use crate::rows::{write_binary, write_json, write_json_string, write_raw_json, MAX_SAFE_INTEGER};
+use crate::rows::{
+    write_binary, write_json, write_json_string, write_non_finite, write_object_mark,
+    write_raw_json, MAX_SAFE_INTEGER,
+};
 
 pub fn write_value(out: &mut Vec<u8>, type_oid: u32, raw: &[u8]) {
     let lossy = String::from_utf8_lossy(raw);
@@ -26,7 +29,10 @@ pub fn write_value(out: &mut Vec<u8>, type_oid: u32, raw: &[u8]) {
         114 | 3802 => write_raw_json(out, raw),
         600 => write_json(out, &parse_point(text)),
         718 => write_json(out, &parse_circle(text)),
-        1186 => write_json(out, &parse_interval(text)),
+        1186 => {
+            write_object_mark(out);
+            write_json(out, &parse_interval(text));
+        }
         199 | 651 | 791 | 1000 | 1001 | 1005 | 1007 | 1008 | 1009 | 1014 | 1015 | 1016 | 1017
         | 1021 | 1022 | 1028 | 1040 | 1041 | 1115 | 1182 | 1183 | 1185 | 1187 | 1231 | 1270
         | 2951 | 3807 | 3907 => write_array(out, type_oid, &parse_array(text)),
@@ -49,8 +55,7 @@ fn write_bigint(out: &mut Vec<u8>, text: &str) {
 
 fn write_float(out: &mut Vec<u8>, text: &str) {
     match text {
-        // JSON.stringify converts these to null
-        "NaN" | "Infinity" | "-Infinity" => out.extend_from_slice(b"null"),
+        "NaN" | "Infinity" | "-Infinity" => write_non_finite(out, text),
         "-0" => out.push(b'0'),
         _ => out.extend_from_slice(text.as_bytes()),
     }

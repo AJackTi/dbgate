@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
@@ -23,10 +24,35 @@ pub fn write_raw_json(out: &mut Vec<u8>, raw: &[u8]) {
     );
 }
 
+static KEEP_JS_VALUES: AtomicBool = AtomicBool::new(false);
+
+/// Prefix of an object which is not plain, eg. PostgresInterval
+pub const OBJECT_MARK: u8 = b'P';
+
+/// Values which don't exist in JSON, but they are needed when copying rows to other formats: infinite numbers, NaN
+/// and objects with `OBJECT_MARK`.
+pub fn keep_js_values(value: bool) {
+    KEEP_JS_VALUES.store(value, Ordering::Relaxed);
+}
+
+pub fn write_object_mark(out: &mut Vec<u8>) {
+    if KEEP_JS_VALUES.load(Ordering::Relaxed) {
+        out.push(OBJECT_MARK);
+    }
+}
+
+/// `text` is NaN, Infinity or -Infinity.
+pub fn write_non_finite(out: &mut Vec<u8>, text: &str) {
+    let is_kept = KEEP_JS_VALUES.load(Ordering::Relaxed);
+    out.extend_from_slice(if is_kept { text } else { "null" }.as_bytes());
+}
+
 /// The same format as JSON.stringify.
 pub fn write_js_number(out: &mut Vec<u8>, value: f64) {
-    if !value.is_finite() {
-        out.extend_from_slice(b"null");
+    if value.is_nan() {
+        write_non_finite(out, "NaN");
+    } else if value.is_infinite() {
+        write_non_finite(out, if value > 0.0 { "Infinity" } else { "-Infinity" });
     } else if value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER as f64 {
         write!(out, "{}", value as i64).expect("writing to memory");
     } else {

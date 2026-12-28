@@ -107,7 +107,7 @@ pub struct TransactionSql {
 pub type Feedback<'a> = &'a mut dyn FnMut(Value);
 
 /// Opened database connection.
-pub trait Driver {
+pub trait Driver: Send {
     fn engine(&self) -> &'static str;
     fn dialect(&self) -> Dialect;
     fn isolation_levels(&self) -> &'static [&'static str];

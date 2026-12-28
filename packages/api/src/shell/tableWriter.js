@@ -1,6 +1,7 @@
 const { fullNameToString, getLogger } = require('dbgate-tools');
 const requireEngineDriver = require('../utility/requireEngineDriver');
 const { connectUtility } = require('../utility/connectUtility');
+const { nativeCopyTableWriter } = require('../utility/rustCopy');
 const logger = getLogger('tableWriter');
 
 /**
@@ -28,7 +29,9 @@ async function tableWriter({ connection, schemaName, pureName, driver, systemCon
   const dbhan = systemConnection || (await connectUtility(driver, connection, 'write'));
 
   try {
-    return await driver.writeTable(dbhan, { schemaName, pureName }, options);
+    const writable = await driver.writeTable(dbhan, { schemaName, pureName }, options);
+    if (systemConnection || options.commitAfterInsert) return writable;
+    return nativeCopyTableWriter(writable, { connection, driver, dbhan, pureName });
   } catch (err) {
     if (options.progressName) {
       process.send({

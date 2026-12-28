@@ -104,7 +104,17 @@ async function runScenario({ connection, schemaName, sessionSql, databaseName, e
       PASSWORD_db: connection.password,
     }),
   };
-  if (!useSidecar) delete env.DBGATE_RUST_SIDECAR;
+  const sidecarLog = path.join(env.WORKSPACE_DIR, 'sidecar.log');
+  fs.writeFileSync(sidecarLog, '');
+  if (useSidecar) {
+    // import and export are finished too quickly to be found between processes
+    const wrapper = path.join(env.WORKSPACE_DIR, 'sidecar.sh');
+    const script = `#!/bin/sh\necho "$1" >> '${sidecarLog}'\nexec '${process.env.DBGATE_RUST_SIDECAR}' "$@"\n`;
+    fs.writeFileSync(wrapper, script, { mode: 0o755 });
+    env.DBGATE_RUST_SIDECAR = wrapper;
+  } else {
+    delete env.DBGATE_RUST_SIDECAR;
+  }
   const server = spawn(process.execPath, [path.join(root, 'packages/api/src/index.js'), '--listen-api'], {
     env,
     stdio: 'ignore',
@@ -185,7 +195,52 @@ async function runScenario({ connection, schemaName, sessionSql, databaseName, e
     const rows = await call('jsldata/get-rows', { jslid, offset: 500, limit: 3 });
     const info = await call('jsldata/get-info', { jslid });
     const processes = connectionProcesses();
-    return { results: { structure, query, selected, saved, preview, rows, info }, processes, processesAfterSave };
+
+    // the same script as from the import/export tab
+    const scriptConnection = { _id: 'db', engine: connection.engine, database: db.database };
+    const imported = { schemaName, pureName: 'departments_imported' };
+    const assign = (variableName, functionName, props) => ({ type: 'assign', variableName, functionName, props });
+    const copyStream = (sourceVar, targetVar) => ({
+      type: 'copyStream',
+      sourceVar,
+      targetVar,
+      progressName: { name: targetVar, runid: { $runid: true } },
+    });
+    const { runid } = await call('runners/start', {
+      script: {
+        type: 'json',
+        packageNames: ['dbgate-plugin-csv'],
+        commands: [
+          assign('table1', 'tableReader', { connection: scriptConnection, ...departments }),
+          assign('file1', 'writer@dbgate-plugin-csv', { fileName: 'departments.csv' }),
+          copyStream('table1', 'file1'),
+          assign('file2', 'reader@dbgate-plugin-csv', { fileName: 'departments.csv' }),
+          assign('table2', 'tableWriter', { connection: scriptConnection, ...imported, createIfNotExists: true }),
+          copyStream('file2', 'table2'),
+        ],
+      },
+    });
+    await retry(
+      async () => childProcesses(server.pid).filter(x => x.includes(runid)),
+      x => x.length === 0
+    );
+    const exportedFile = path.join(env.WORKSPACE_DIR, 'run', runid, 'departments.csv');
+    const exported = fs.readFileSync(exportedFile, 'utf-8');
+    // columns contain an ID of the new table
+    const { rows: importedRows } = await call('database-connections/query-data', {
+      ...db,
+      sql: 'SELECT * FROM departments_imported ORDER BY id',
+    });
+    const copyProcesses = fs
+      .readFileSync(sidecarLog, 'utf-8')
+      .split('\n')
+      .filter(x => x === 'copyProcess').length;
+    return {
+      results: { structure, query, selected, saved, preview, rows, info, exported, importedRows },
+      processes,
+      processesAfterSave,
+      copyProcesses,
+    };
   } finally {
     server.kill();
   }
@@ -199,6 +254,7 @@ async function runScenario({ connection, schemaName, sessionSql, databaseName, e
       const js = await runScenario(server, port, false);
       // both scenarios change the same row
       await server.run("UPDATE departments SET name = 'Ops', budget = NULL WHERE id = 2");
+      await server.run('DROP TABLE departments_imported');
       const rust = await runScenario(server, port + 1, true);
       assert.deepEqual(rust.results, js.results);
       assert.ok(js.results.query.rows.length >= 4);
@@ -209,6 +265,10 @@ async function runScenario({ connection, schemaName, sessionSql, databaseName, e
       const [saved] = js.results.saved[2].rows;
       assert.equal(saved.name, 'Ops;2');
       assert.equal(Number(saved.budget.$decimal ?? saved.budget), 20);
+      assert.match(js.results.exported, /Ops;2/);
+      assert.ok(js.results.importedRows.length >= 2);
+      assert.equal(js.copyProcesses, 0);
+      assert.equal(rust.copyProcesses, 2, 'export and import');
       assert.equal(rust.processesAfterSave.length, 1, 'JS process is not needed for saving');
       const sidecars = rust.processes.filter(x => x.startsWith(process.env.DBGATE_RUST_SIDECAR));
       assert.equal(sidecars.length, 2, `Processes: ${rust.processes.join('\n')}`);

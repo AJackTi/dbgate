@@ -17,6 +17,10 @@ pub struct Client {
     db: *mut Sqlite3,
 }
 
+// SAFETY: SQLite is compiled with SQLITE_THREADSAFE=2, connection can be used by any thread, but not by more
+// threads at once. This type is not Sync and statements borrow it, so they cannot be moved separately.
+unsafe impl Send for Client {}
+
 impl Client {
     pub fn open(file: &str, is_read_only: bool) -> Result<Client, DbError> {
         let file = file.trim();

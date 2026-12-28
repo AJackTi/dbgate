@@ -1,7 +1,8 @@
 # Rust sidecar (prototype)
 
 Experimental replacement of the Node processes holding PostgreSQL, MySQL, MariaDB and SQLite connections
-(`databaseConnectionProcess` and `sessionProcess` in `packages/api/src/proc`). The API server, frontend and all other database engines are unchanged.
+(`databaseConnectionProcess` and `sessionProcess` in `packages/api/src/proc`), and of copying data in import and export.
+The API server, frontend and all other database engines are unchanged.
 
 ## Usage
 
@@ -35,7 +36,25 @@ Node processes are still used:
 - when the sidecar cannot be started
 - as a helper with its own connection, started on the first message which is not implemented in Rust (SQL
   generator, deploy, chat...). The connection then needs more memory than without the sidecar.
-- for server connections (list of databases, server summary), import and export
+- for server connections (list of databases, server summary)
+
+## Import and export
+
+`dbgateApi.copyStream` copies data in the sidecar (`dbgate-sidecar copyProcess`), when both sides are supported:
+
+- readers: `tableReader`, `queryReader` (SQL), `jsonLinesReader`, `archiveReader`, `jslDataReader`, reader of the CSV plugin
+- writers: `tableWriter`, `jsonLinesWriter`, `archiveWriter`, `jsonWriter`, `sqlDataWriter`, writer of the CSV plugin
+
+Readers and writers only describe the data (`packages/api/src/utility/rustCopy.js`), their streams are created when they are
+needed by something else. Scripts don't have to be changed. Tables are created, dropped and truncated by the JS part, the
+sidecar only inserts rows. It exits when the script is cancelled.
+
+The JS implementation is used for other formats (Excel, XML, JSON files as a source...), other databases, connections listed
+above, encodings other than UTF-8, delimiters longer than one character, `systemConnection`, `commitAfterInsert`, and
+nested properties in the column map.
+
+Rows are inserted in statements of up to 2020 rows (101 rows in JS), if the database can roll the whole statement back.
+After an error, the rows are sent again in statements of 101 rows, so the same rows stay in the table as in JS.
 
 ## Known differences
 
@@ -48,6 +67,17 @@ These are errors of the Node processes, which are not repeated:
 - SQLite: results loaded before reaching the limit of rows are kept
 - SQLite: failed reading of a query into a file is finished, the Node process never answers
 - error in `COMMIT` is reported when saving data
+- PostgreSQL and SQLite: when a query fails during an export, the export fails. In the Node process, the export looks
+  successful, but the file is not complete.
+- import of a JSON lines file with an invalid line reports an error, the Node process exits without it
+- SQLite: table can be copied inside of one database, the Node process fails with `database is locked`
+
+Other differences in import and export:
+
+- rows of a JSON lines file which are not objects (eg. numbers) are refused
+- with `limitRows`, the rest of the file is not checked
+- triggers defined for the whole statement are fired fewer times, sequences can have gaps after an error
+- the target file is truncated when copying starts, not when the writer is created
 
 Results of MySQL in character sets which cannot be decoded (eg. `dec8`, `macroman`) close the connection with an error.
 This can happen only after `SET NAMES`, results are sent in `utf8mb4` by default.

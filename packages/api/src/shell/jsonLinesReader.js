@@ -3,6 +3,7 @@ const stream = require('stream');
 const { createLineStream } = require('../utility/lineStream');
 const { getLogger } = require('dbgate-tools');
 const download = require('./download');
+const { nativeCopyReader } = require('../utility/rustCopy');
 const logger = getLogger('jsonLinesReader');
 
 class ParseStream extends stream.Transform {
@@ -46,14 +47,16 @@ async function jsonLinesReader({ fileName, encoding = 'utf-8', limitRows = undef
 
   const downloadedFile = await download(fileName);
 
-  const fileStream = fs.createReadStream(
-    downloadedFile,
-    // @ts-ignore
-    encoding
-  );
-  const liner = createLineStream(fileStream);
-  const parser = new ParseStream({ limitRows });
-  return [liner, parser];
+  return nativeCopyReader({ type: 'jsonl', fileName: downloadedFile, encoding, limitRows }, () => {
+    const fileStream = fs.createReadStream(
+      downloadedFile,
+      // @ts-ignore
+      encoding
+    );
+    const liner = createLineStream(fileStream);
+    const parser = new ParseStream({ limitRows });
+    return [liner, parser];
+  });
 }
 
 module.exports = jsonLinesReader;

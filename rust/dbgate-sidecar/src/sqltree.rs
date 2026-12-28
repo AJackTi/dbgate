@@ -69,7 +69,7 @@ fn as_items(value: &Value) -> &[Value] {
 }
 
 /// `2024-01-02T03:04:05+02:00` => `2024-01-02T03:04:05`
-fn strip_time_zone(value: &str) -> &str {
+pub fn strip_time_zone(value: &str) -> &str {
     if let Some(value) = value.strip_suffix('Z') {
         return value;
     }

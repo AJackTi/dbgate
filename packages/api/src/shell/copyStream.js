@@ -1,5 +1,6 @@
 const EnsureStreamHeaderStream = require('../utility/EnsureStreamHeaderStream');
 const ColumnMapTransformStream = require('../utility/ColumnMapTransformStream');
+const { runNativeCopy, openJsStreams } = require('../utility/rustCopy');
 const streamPipeline = require('../utility/streamPipeline');
 const { getLogger, extractErrorLogData, RowProgressReporter, extractErrorMessage } = require('dbgate-tools');
 const logger = getLogger('copyStream');
@@ -42,9 +43,9 @@ async function copyStream(input, output, options) {
   }
 
   const transforms = [];
+  const reporter = progressName ? new RowProgressReporter(progressName, 'readRowCount') : null;
 
-  if (progressName) {
-    const reporter = new RowProgressReporter(progressName, 'readRowCount');
+  if (reporter) {
     transforms.push(new ReportingTransform(reporter));
   }
   if (columns) {
@@ -55,7 +56,9 @@ async function copyStream(input, output, options) {
   }
 
   try {
-    await streamPipeline(input, transforms, output);
+    if (!(await runNativeCopy(input, output, { columns, reporter }))) {
+      await streamPipeline(await openJsStreams(input), transforms, await openJsStreams(output));
+    }
 
     if (progressName) {
       process.send({

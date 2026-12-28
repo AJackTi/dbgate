@@ -59,10 +59,9 @@ function isSupportedConnection(processName, connection) {
 }
 
 /** The same steps as in connectUtility, the sidecar gets a connection which it can directly open. */
-async function resolveConnection(connection, driver) {
+async function resolveConnection(connection, driver, getSshTunnel) {
   // connectUtility loads controllers, which load this module
   const { extractConnectionSslParams } = require('./connectUtility');
-  const { getSshTunnel } = require('./sshTunnel');
 
   const decrypted = { database: connection.defaultDatabase, ...decryptConnection(connection) };
   if (!decrypted.port) decrypted.port = String(driver.defaultPort);
@@ -95,6 +94,22 @@ async function resolveConnection(connection, driver) {
     if (ssl) resolved.ssl = { caFile: ssl.sslCaFile, rejectUnauthorized: ssl.rejectUnauthorized };
   }
   return resolved;
+}
+
+/** Every line of the output is one message */
+function readMessages(output, handleMessage) {
+  let chunks = [];
+  output.on('data', data => {
+    let start = 0;
+    for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
+      chunks.push(data.subarray(start, end));
+      const line = chunks.length == 1 ? chunks[0] : Buffer.concat(chunks);
+      chunks = [];
+      start = end + 1;
+      handleMessage(JSON.parse(line.toString('utf-8')));
+    }
+    if (start < data.length) chunks.push(data.subarray(start));
+  });
 }
 
 /**
@@ -138,7 +153,7 @@ class RustSidecarProcess extends EventEmitter {
       this.jsHelper?.kill();
       this.emit('exit', code);
     });
-    this.readMessages();
+    readMessages(this.child.stdout, message => this.handleSidecarMessage(message));
   }
 
   get pid() {
@@ -148,21 +163,6 @@ class RustSidecarProcess extends EventEmitter {
   kill() {
     this.jsHelper?.kill();
     return (this.jsReplacement ?? this.child).kill();
-  }
-
-  readMessages() {
-    let chunks = [];
-    this.child.stdout.on('data', data => {
-      let start = 0;
-      for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
-        chunks.push(data.subarray(start, end));
-        const line = chunks.length == 1 ? chunks[0] : Buffer.concat(chunks);
-        chunks = [];
-        start = end + 1;
-        this.handleSidecarMessage(JSON.parse(line.toString('utf-8')));
-      }
-      if (start < data.length) chunks.push(data.subarray(start));
-    });
   }
 
   /** @param {(err?: Error) => void} [callback] */
@@ -227,7 +227,8 @@ class RustSidecarProcess extends EventEmitter {
         const connection = this.isSession ? _.omit(message, ['msgtype', 'globalSettings']) : message.connection;
         let resolved;
         try {
-          resolved = await resolveConnection(connection, this.driver);
+          const { getSshTunnel } = require('./sshTunnel');
+          resolved = await resolveConnection(connection, this.driver, getSshTunnel);
         } catch (err) {
           resolved = { error: extractErrorMessage(err) };
         }
@@ -407,4 +408,6 @@ function startConnectionProcess(processName, connection, forkJsProcess) {
 module.exports = {
   startConnectionProcess,
   isSupportedConnection,
+  resolveConnection,
+  readMessages,
 };

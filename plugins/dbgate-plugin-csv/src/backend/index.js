@@ -9,5 +9,6 @@ module.exports = {
   },
   initialize(dbgateEnv) {
     reader.initialize(dbgateEnv);
+    writer.initialize(dbgateEnv);
   },
 };

@@ -40,6 +40,7 @@ const unzipDirectory = require('./unzipDirectory');
 const zipJsonLinesData = require('./zipJsonLinesData');
 const unzipJsonLinesData = require('./unzipJsonLinesData');
 const unzipJsonLinesFile = require('./unzipJsonLinesFile');
+const { nativeCopyReader, nativeCopyWriter } = require('../utility/rustCopy');
 
 const dbgateApi = {
   queryReader,
@@ -83,6 +84,8 @@ const dbgateApi = {
   zipJsonLinesData,
   unzipJsonLinesData,
   unzipJsonLinesFile,
+  nativeCopyReader,
+  nativeCopyWriter,
 };
 
 requirePlugin.initializeDbgateApi(dbgateApi);

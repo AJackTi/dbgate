@@ -1,6 +1,7 @@
 //! Replacement of forked Node processes, which hold database connections. Started by
 //! packages/api/src/utility/rustSidecar.js, see rust/README.md for the protocol.
 
+mod copy;
 mod database;
 mod db;
 mod ipc;
@@ -38,6 +39,8 @@ fn main() {
     let ping_timeout = match process_name.as_str() {
         "databaseConnectionProcess" => Duration::from_secs(40),
         "sessionProcess" => Duration::from_secs(120),
+        // finished together with the parent process, there are no pings
+        "copyProcess" => Duration::from_secs(u32::MAX.into()),
         // used by tests, reads `select` commands from standard input
         "dumpSqlSelect" => {
             return dump_sql_selects(match std::env::args().nth(2).as_deref() {
@@ -52,20 +55,25 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let is_copy = process_name == "copyProcess";
     let is_session = process_name == "sessionProcess";
     let watchdog = Watchdog::start(ping_timeout);
     let (message_sender, messages) = channel();
     let (reply_sender, replies) = channel();
 
     let worker_watchdog = watchdog.clone();
-    std::thread::spawn(move || {
-        if is_session {
+    let worker = std::thread::Builder::new().stack_size(copy::STACK_SIZE);
+    let run_worker = move || {
+        if is_copy {
+            copy::run(messages);
+        } else if is_session {
             session::run(messages, replies, worker_watchdog);
         } else {
             database::run(messages);
         }
         std::process::exit(0);
-    });
+    };
+    worker.spawn(run_worker).expect("starting a thread");
 
     for line in io::stdin().lock().split(b'\n') {
         let Ok(line) = line else { break };

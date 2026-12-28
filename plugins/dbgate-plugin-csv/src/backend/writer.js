@@ -6,6 +6,8 @@ const { getLogger } = global.DBGATE_PACKAGES['dbgate-tools'];
 
 const logger = getLogger('csvWriter');
 
+let dbgateApi;
+
 class RecodeTransform extends stream.Transform {
   constructor(toEncoding = 'utf8') {
     super({ readableObjectMode: false, writableObjectMode: false });
@@ -154,48 +156,71 @@ async function writer({
   booleanFormat,
 }) {
   logger.info(`DBGM-00133 Writing file ${fileName}`);
-  const csvPrepare = new CsvPrepareStream({ header, booleanFormat });
-  const csvStream = csv.stringify({ delimiter, quoted, record_delimiter: recordDelimiter || undefined });
-  const fileStream = fs.createWriteStream(fileName, encoding);
-  if (writeBom) {
-    switch (encoding.toLowerCase()) {
-      case 'utf-8':
-      case 'utf8':
-        fileStream.write(Buffer.from([0xef, 0xbb, 0xbf]));
-        break;
-      case 'utf-16':
-      case 'utf16':
-        fileStream.write(Buffer.from([0xff, 0xfe]));
-        break;
-      case 'utf-16le':
-      case 'utf16le':
-        fileStream.write(Buffer.from([0xff, 0xfe]));
-        break;
-      case 'utf-16be':
-      case 'utf16be':
-        fileStream.write(Buffer.from([0xfe, 0xff]));
-        break;
-      case 'utf-32le':
-      case 'utf32le':
-        fileStream.write(Buffer.from([0xff, 0xfe, 0x00, 0x00]));
-        break;
-      case 'utf-32be':
-      case 'utf32be':
-        fileStream.write(Buffer.from([0x00, 0x00, 0xfe, 0xff]));
-        break;
-      default:
-        break;
+  const createStreams = () => {
+    const csvPrepare = new CsvPrepareStream({ header, booleanFormat });
+    const csvStream = csv.stringify({ delimiter, quoted, record_delimiter: recordDelimiter || undefined });
+    const fileStream = fs.createWriteStream(fileName, encoding);
+    if (writeBom) {
+      switch (encoding.toLowerCase()) {
+        case 'utf-8':
+        case 'utf8':
+          fileStream.write(Buffer.from([0xef, 0xbb, 0xbf]));
+          break;
+        case 'utf-16':
+        case 'utf16':
+          fileStream.write(Buffer.from([0xff, 0xfe]));
+          break;
+        case 'utf-16le':
+        case 'utf16le':
+          fileStream.write(Buffer.from([0xff, 0xfe]));
+          break;
+        case 'utf-16be':
+        case 'utf16be':
+          fileStream.write(Buffer.from([0xfe, 0xff]));
+          break;
+        case 'utf-32le':
+        case 'utf32le':
+          fileStream.write(Buffer.from([0xff, 0xfe, 0x00, 0x00]));
+          break;
+        case 'utf-32be':
+        case 'utf32be':
+          fileStream.write(Buffer.from([0x00, 0x00, 0xfe, 0xff]));
+          break;
+        default:
+          break;
+      }
     }
-  }
-  if (writeSepHeader) {
-    fileStream.write(`sep=${delimiter}${recordDelimiter || '\n'}`);
-  }
+    if (writeSepHeader) {
+      fileStream.write(`sep=${delimiter}${recordDelimiter || '\n'}`);
+    }
 
-  csvPrepare.requireFixedStructure = true;
+    csvPrepare.requireFixedStructure = true;
 
-  return encoding.toLowerCase() === 'utf8' || encoding.toLowerCase() === 'utf-8'
-    ? [csvPrepare, csvStream, fileStream]
-    : [csvPrepare, csvStream, new RecodeTransform(encoding), fileStream];
+    return encoding.toLowerCase() === 'utf8' || encoding.toLowerCase() === 'utf-8'
+      ? [csvPrepare, csvStream, fileStream]
+      : [csvPrepare, csvStream, new RecodeTransform(encoding), fileStream];
+  };
+  // not available in older versions of the API
+  if (!dbgateApi?.nativeCopyWriter) return createStreams();
+  return dbgateApi.nativeCopyWriter(
+    {
+      type: 'csv',
+      fileName,
+      encoding,
+      header,
+      delimiter,
+      quoted,
+      writeBom,
+      writeSepHeader,
+      recordDelimiter,
+      booleanFormat,
+    },
+    createStreams
+  );
 }
+
+writer.initialize = (dbgateEnv) => {
+  dbgateApi = dbgateEnv.dbgateApi;
+};
 
 module.exports = writer;

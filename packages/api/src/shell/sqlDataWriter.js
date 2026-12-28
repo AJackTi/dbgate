@@ -3,6 +3,7 @@ const stream = require('stream');
 const path = require('path');
 const { driverBase, getLogger } = require('dbgate-tools');
 const requireEngineDriver = require('../utility/requireEngineDriver');
+const { nativeCopyWriter } = require('../utility/rustCopy');
 const logger = getLogger('sqlDataWriter');
 
 class SqlizeStream extends stream.Transform {
@@ -42,9 +43,11 @@ class SqlizeStream extends stream.Transform {
 
 async function sqlDataWriter({ fileName, dataName, driver, encoding = 'utf-8' }) {
   logger.info(`DBGM-00063 Writing file ${fileName}`);
-  const stringify = new SqlizeStream({ fileName, dataName });
-  const fileStream = fs.createWriteStream(fileName, encoding);
-  return [stringify, fileStream];
+  return nativeCopyWriter({ type: 'sql', fileName, encoding, dataName }, () => {
+    const stringify = new SqlizeStream({ fileName, dataName });
+    const fileStream = fs.createWriteStream(fileName, encoding);
+    return [stringify, fileStream];
+  });
   // stringify.pipe(fileStream);
   // stringify['finisher'] = fileStream;
   // return stringify;
