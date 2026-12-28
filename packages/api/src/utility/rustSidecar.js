@@ -1,0 +1,357 @@
+const _ = require('lodash');
+const { spawn } = require('child_process');
+const { EventEmitter } = require('events');
+const { PassThrough } = require('stream');
+const { splitQuery } = require('dbgate-query-splitter');
+const { getLogger, extractErrorLogData, extractErrorMessage } = require('dbgate-tools');
+
+const { decryptConnection } = require('./crypting');
+const { jsldir } = require('./directories');
+const requireEngineDriver = require('./requireEngineDriver');
+const pipeForkLogs = require('./pipeForkLogs');
+const { isProApp } = require('./checkLicense');
+const { enrichQueryResultColumns } = require('./queryResultMetadata');
+const { getQueryResultUpdateSql } = require('./queryResultChangeSet');
+
+const logger = getLogger('rustSidecar');
+
+// Messages of databaseConnectionProcess implemented in Rust, all others are handled by the JS process
+const NATIVE_DATABASE_MESSAGES = [
+  'connect',
+  'ping',
+  'syncModel',
+  'getStructure',
+  'queryData',
+  'sqlSelect',
+  'loadFieldValues',
+  'schemaList',
+  'runScript',
+];
+
+// Messages describing state of the connection. When JS process is only a helper, these are sent from Rust.
+const CONNECTION_STATE_MESSAGES = ['status', 'structure', 'structureTime', 'version', 'ping'];
+
+function isSupportedConnection(processName, connection) {
+  return (
+    connection?.engine == 'postgres@dbgate-plugin-postgres' &&
+    !connection.useDatabaseUrl &&
+    connection.authType != 'awsIam' &&
+    !connection.sslCertFile &&
+    !connection.sslKeyFile &&
+    !connection._id?.startsWith('cloud://') &&
+    // pg reads SSL configuration from this variable
+    !process.env.PGSSLMODE &&
+    // charts are computed from query results in the session process
+    !(processName == 'sessionProcess' && isProApp())
+  );
+}
+
+/** The same steps as in connectUtility, the sidecar gets a connection which it can directly open. */
+async function resolveConnection(connection, driver) {
+  // connectUtility loads controllers, which load this module
+  const { extractConnectionSslParams } = require('./connectUtility');
+  const { getSshTunnel } = require('./sshTunnel');
+
+  const decrypted = { database: connection.defaultDatabase, ...decryptConnection(connection) };
+  if (!decrypted.port) decrypted.port = String(driver.defaultPort);
+  /** @type {any} */
+  const resolved = _.pick(decrypted, [
+    'server',
+    'port',
+    'user',
+    'password',
+    'database',
+    'isReadOnly',
+    'useSeparateSchemas',
+    'defaultIsolationLevel',
+  ]);
+
+  if (connection.useSshTunnel) {
+    const tunnel = await getSshTunnel(decrypted);
+    if (tunnel.state == 'error') throw new Error(tunnel.message);
+    resolved.server = tunnel.localHost;
+    resolved.port = tunnel.localPort;
+  }
+  if (connection.authType == 'socket') {
+    resolved.socketPath = connection.socketPath || driver.defaultSocketPath;
+    resolved.port = driver.defaultPort;
+  } else {
+    const ssl = await extractConnectionSslParams(connection);
+    if (ssl) resolved.ssl = { caFile: ssl.sslCaFile, rejectUnauthorized: ssl.rejectUnauthorized };
+  }
+  return resolved;
+}
+
+/**
+ * Runs the Rust sidecar behind the interface of a forked process, which is used by controllers.
+ *
+ * JS process is still used in two cases:
+ * - as a replacement, when the sidecar cannot be started or when it refuses the database
+ * - as a helper with its own connection, for messages of databaseConnectionProcess not implemented in Rust
+ */
+class RustSidecarProcess extends EventEmitter {
+  constructor(processName, connection, forkJsProcess) {
+    super();
+    this.isSession = processName == 'sessionProcess';
+    this.driver = requireEngineDriver(connection);
+    this.forkJsProcess = forkJsProcess;
+    this.jsReplacement = null;
+    this.jsHelper = null;
+    this.helperRequests = new Set();
+    this.connectMessage = null;
+    // messages to be repeated in the replacement process, null when the database is connected
+    this.unconfirmedMessages = [];
+    this.structure = null;
+    this.queries = {};
+    this.sendQueue = Promise.resolve();
+    // log records are received as messages, this stream is only a part of the interface
+    this.stdout = new PassThrough();
+
+    this.child = spawn(process.env.DBGATE_RUST_SIDECAR, [processName], { stdio: ['pipe', 'pipe', 'pipe'] });
+    this.stderr = this.child.stderr;
+    // failed write is followed by exit
+    this.child.stdin.on('error', err => logger.debug(extractErrorLogData(err), 'DBGM-00000 Rust sidecar input closed'));
+    this.child.on('error', err => {
+      logger.error(extractErrorLogData(err), 'DBGM-00000 Error running Rust sidecar');
+      if (this.child.pid == null) this.replaceWithJsProcess();
+    });
+    // all output is processed before this event, unlike for the "exit" event
+    this.child.on('close', code => {
+      if (this.jsReplacement) return;
+      this.jsHelper?.kill();
+      this.emit('exit', code);
+    });
+    this.readMessages();
+  }
+
+  get pid() {
+    return (this.jsReplacement ?? this.child).pid;
+  }
+
+  kill() {
+    this.jsHelper?.kill();
+    return (this.jsReplacement ?? this.child).kill();
+  }
+
+  readMessages() {
+    let chunks = [];
+    this.child.stdout.on('data', data => {
+      let start = 0;
+      for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
+        chunks.push(data.subarray(start, end));
+        const line = chunks.length == 1 ? chunks[0] : Buffer.concat(chunks);
+        chunks = [];
+        start = end + 1;
+        this.handleSidecarMessage(JSON.parse(line.toString('utf-8')));
+      }
+      if (start < data.length) chunks.push(data.subarray(start));
+    });
+  }
+
+  /** @param {(err?: Error) => void} [callback] */
+  send(message, callback = undefined) {
+    // preparing of messages is asynchronous, but order must be kept
+    this.sendQueue = this.sendQueue.then(async () => {
+      try {
+        await this.sendCore(message);
+        callback?.();
+      } catch (err) {
+        logger.error(extractErrorLogData(err), 'DBGM-00000 Error sending message to Rust sidecar');
+        if (message.msgid) this.emitErrorResponse(message.msgid, err);
+        else callback?.(err);
+      }
+    });
+  }
+
+  async sendCore(message) {
+    if (this.jsReplacement) {
+      this.jsReplacement.send(message);
+      return;
+    }
+    const { msgtype } = message;
+    if (msgtype == 'connect') this.connectMessage = message;
+    else if (msgtype != 'ping') this.unconfirmedMessages?.push(message);
+
+    if (!this.isSession) {
+      if (!NATIVE_DATABASE_MESSAGES.includes(msgtype)) {
+        this.sendToJsHelper(message);
+        return;
+      }
+      if (msgtype == 'ping' || msgtype == 'syncModel') this.jsHelper?.send(message);
+    }
+
+    const translated = await this.translateMessage(message);
+    // could be replaced when waiting
+    if (this.jsReplacement) return;
+    this.child.stdin.write(JSON.stringify(translated) + '\n');
+  }
+
+  async translateMessage(message) {
+    switch (message.msgtype) {
+      case 'connect': {
+        const connection = this.isSession ? _.omit(message, ['msgtype', 'globalSettings']) : message.connection;
+        let resolved;
+        try {
+          resolved = await resolveConnection(connection, this.driver);
+        } catch (err) {
+          resolved = { error: extractErrorMessage(err) };
+        }
+        return {
+          msgtype: 'connect',
+          connection: resolved,
+          structure: this.isSession ? undefined : message.structure,
+          globalSettings: message.globalSettings,
+          jslDirectory: this.isSession ? jsldir() : undefined,
+        };
+      }
+      case 'queryData':
+        this.queries[message.msgid] = message.sql;
+        return message;
+      case 'runScript':
+        return { ..._.omit(message, ['sql']), sqlItems: this.splitScript(message.sql) };
+      case 'saveQueryResultData':
+        return {
+          ..._.pick(message, ['msgid', 'autoCommit']),
+          msgtype: 'runScript',
+          sqlItems: this.splitScript(getQueryResultUpdateSql(this.driver, message.changeSet, message.sql)),
+        };
+      case 'executeQuery': {
+        this.structure = message.dbinfo;
+        const sqlItems = splitQuery(message.sql, {
+          ...this.driver.getQuerySplitterOptions('stream'),
+          returnRichInfo: true,
+        });
+        return {
+          ..._.pick(message, ['msgtype', 'autoCommit', 'limitRows']),
+          // @ts-ignore
+          sqlItems: sqlItems.map(item => ({ text: item.text, startLine: (item.trimStart || item.start)?.line })),
+        };
+      }
+      default:
+        return message;
+    }
+  }
+
+  splitScript(sql) {
+    return sql ? splitQuery(sql, this.driver.getQuerySplitterOptions('script')) : [];
+  }
+
+  async handleSidecarMessage(message) {
+    switch (message.msgtype) {
+      case 'sidecarLog':
+        logger[message.level](message.message);
+        return;
+      case 'sidecarConnected':
+        this.unconfirmedMessages = null;
+        return;
+      case 'sidecarUnsupported':
+        logger.info(`DBGM-00000 Using JS driver instead of Rust sidecar: ${message.reason}`);
+        this.replaceWithJsProcess();
+        return;
+      case 'enrichColumns': {
+        const columns = await this.enrichColumns(message.sql, message.columns);
+        this.child.stdin.write(JSON.stringify({ msgtype: 'enrichColumnsResponse', columns }) + '\n');
+        return;
+      }
+      case 'structure':
+        this.structure = message.structure;
+        break;
+      case 'response': {
+        const sql = message.sidecarSql ?? this.queries[message.msgid];
+        delete this.queries[message.msgid];
+        delete message.sidecarSql;
+        if (message.columns) message.columns = await this.enrichColumns(sql, message.columns);
+        break;
+      }
+    }
+    this.emit('message', message);
+  }
+
+  enrichColumns(sql, columns) {
+    const logError = err => logger.warn(extractErrorLogData(err), 'DBGM-00000 Error enriching query columns');
+    return enrichQueryResultColumns({
+      columns,
+      sql,
+      driver: this.driver,
+      dbhan: null,
+      dbinfo: this.structure,
+      onNativeMetadataError: logError,
+      onFallbackMetadataError: logError,
+    });
+  }
+
+  emitErrorResponse(msgid, err) {
+    this.emit('message', { msgtype: 'response', msgid, errorMessage: extractErrorMessage(err) });
+  }
+
+  replaceWithJsProcess() {
+    if (this.jsReplacement) return;
+    const subprocess = this.forkJsProcess();
+    this.jsReplacement = subprocess;
+    this.jsHelper?.kill();
+    this.jsHelper = null;
+    pipeForkLogs(subprocess);
+    subprocess.on('message', message => this.emit('message', message));
+    subprocess.on('exit', code => this.emit('exit', code));
+    subprocess.on('error', err => this.emit('error', err));
+    if (this.connectMessage) subprocess.send(this.connectMessage);
+    for (const message of this.unconfirmedMessages ?? []) subprocess.send(message);
+    this.unconfirmedMessages = null;
+  }
+
+  sendToJsHelper(message) {
+    if (!this.jsHelper) this.startJsHelper();
+    if (message.msgid) this.helperRequests.add(message.msgid);
+    this.jsHelper.send(message);
+  }
+
+  startJsHelper() {
+    const subprocess = this.forkJsProcess();
+    this.jsHelper = subprocess;
+    pipeForkLogs(subprocess);
+    subprocess.on('message', message => {
+      if (CONNECTION_STATE_MESSAGES.includes(message.msgtype)) return;
+      if (message.msgid) this.helperRequests.delete(message.msgid);
+      this.emit('message', message);
+    });
+    subprocess.on('exit', () => {
+      if (this.jsHelper != subprocess) return;
+      this.jsHelper = null;
+      const requests = [...this.helperRequests];
+      this.helperRequests.clear();
+      for (const msgid of requests) {
+        this.emitErrorResponse(msgid, new Error('DBGM-00000 Database process exited before response was received'));
+      }
+    });
+    subprocess.on('error', err => logger.error(extractErrorLogData(err), 'DBGM-00000 Error in JS helper process'));
+    subprocess.send({
+      ...this.connectMessage,
+      structure: this.structure,
+      // refreshed together with the structure in the sidecar
+      globalSettings: _.omit(this.connectMessage.globalSettings, ['connection.autoRefresh']),
+    });
+  }
+}
+
+/**
+ * Starts process holding a database connection.
+ *
+ * Experimental: when environment variable DBGATE_RUST_SIDECAR contains path to the sidecar binary (see /rust),
+ * it is used instead of the JS process for connections which it supports.
+ *
+ * @param {'databaseConnectionProcess' | 'sessionProcess'} processName
+ * @param {() => import('child_process').ChildProcess} forkJsProcess
+ * @returns {import('child_process').ChildProcess}
+ */
+function startConnectionProcess(processName, connection, forkJsProcess) {
+  if (!process.env.DBGATE_RUST_SIDECAR || !isSupportedConnection(processName, connection)) {
+    return forkJsProcess();
+  }
+  // @ts-ignore only the used part of ChildProcess is implemented
+  return new RustSidecarProcess(processName, connection, forkJsProcess);
+}
+
+module.exports = {
+  startConnectionProcess,
+  isSupportedConnection,
+};

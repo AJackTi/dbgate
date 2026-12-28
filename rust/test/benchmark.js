@@ -1,0 +1,134 @@
+// Compares JS processes with the Rust sidecar. Usage: API_BUNDLE=packages/api/dist/bundle.js node rust/test/benchmark.js
+const fs = require('fs');
+const path = require('path');
+const { TestProcess, psql } = require('./harness');
+
+const database = `sidecar_bench_${process.pid}`;
+const RUNS = Number(process.env.RUNS || 5);
+const SESSION_ROWS = 500000;
+const QUERY_ROWS = 50000;
+
+const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+
+/** Private memory: pages shared between Node processes are not included */
+function memory(pid) {
+  const read = (file, name) => Number(fs.readFileSync(`/proc/${pid}/${file}`, 'utf-8').match(`${name}:\\s+(\\d+)`)[1]);
+  return {
+    private: (read('smaps_rollup', 'Private_Dirty') + read('smaps_rollup', 'Private_Clean')) / 1024,
+    peak: read('status', 'VmHWM') / 1024,
+  };
+}
+
+const cpuSeconds = pid => {
+  const fields = fs.readFileSync(`/proc/${pid}/stat`, 'utf-8').split(') ')[1].split(' ');
+  return (Number(fields[11]) + Number(fields[12])) / 100;
+};
+
+async function measure(callback) {
+  const started = performance.now();
+  await callback();
+  return performance.now() - started;
+}
+
+async function runDatabase(implementation) {
+  const started = performance.now();
+  const process = new TestProcess(implementation, 'databaseConnectionProcess');
+  const connected = process.connectDatabase(database);
+  await process.request({ msgtype: 'queryData', sql: 'SELECT 1' });
+  const firstQuery = performance.now() - started;
+  await connected;
+  const structure = performance.now() - started;
+  const { pid } = process.subprocess;
+  const idle = memory(pid).private;
+  const query = await measure(() =>
+    process.request({ msgtype: 'queryData', sql: `SELECT * FROM bench LIMIT ${QUERY_ROWS}` })
+  );
+  await process.close();
+  return {
+    'DB: start to first query [ms]': firstQuery,
+    'DB: start to loaded structure, 200 tables [ms]': structure,
+    'DB: private memory after connect [MB]': idle,
+    [`DB: queryData ${QUERY_ROWS} rows [ms]`]: query,
+  };
+}
+
+async function runSession(implementation) {
+  let session;
+  const start = await measure(async () => {
+    session = new TestProcess(implementation, 'sessionProcess');
+    session.connectSession(database);
+    await session.execute({ msgtype: 'executeQuery', sql: 'SELECT 1' });
+  });
+  const { pid } = session.subprocess;
+  const idle = memory(pid).private;
+  const cpu = cpuSeconds(pid);
+  const time = await measure(async () => {
+    session.send({ msgtype: 'executeQuery', sql: `SELECT * FROM bench LIMIT ${SESSION_ROWS}` });
+    const { rowCount } = await session.waitFor(x => x.msgtype == 'endrecordset' && x.rowCount > 1, 0, 120000);
+    if (rowCount != SESSION_ROWS) throw new Error(`Unexpected row count ${rowCount}`);
+  });
+  const result = {
+    'Session: start to first result [ms]': start,
+    'Session: private memory after connect [MB]': idle,
+    [`Session: ${SESSION_ROWS} rows to file [ms]`]: time,
+    [`Session: ${SESSION_ROWS} rows, CPU time [ms]`]: (cpuSeconds(pid) - cpu) * 1000,
+    [`Session: ${SESSION_ROWS} rows, peak RSS [MB]`]: memory(pid).peak,
+  };
+  await session.close();
+  for (const file of fs.readdirSync(path.join(process.env.WORKSPACE_DIR, 'jsl'))) {
+    fs.unlinkSync(path.join(process.env.WORKSPACE_DIR, 'jsl', file));
+  }
+  return result;
+}
+
+async function main() {
+  psql('postgres', ['-c', `CREATE DATABASE ${database}`]);
+  try {
+    psql(database, [
+      '-c',
+      `CREATE TABLE bench AS SELECT x AS id, 'name ' || x AS name, md5(x::text) AS hash, x * 1.25 AS price,
+         x::bigint * 1000 AS big, x % 3 = 0 AS flag, timestamp '2024-01-01' + x * interval '1 minute' AS created,
+         CASE WHEN x % 5 = 0 THEN NULL ELSE x / 7.0::float8 END AS ratio
+       FROM generate_series(1, ${SESSION_ROWS}) x`,
+      '-c',
+      `DO $$ BEGIN FOR i IN 1..200 LOOP
+         EXECUTE format('CREATE TABLE t_%s (id serial PRIMARY KEY, a int, b varchar(20), c timestamp, d numeric(10,2))', i);
+       END LOOP; END $$`,
+      '-c',
+      'VACUUM ANALYZE bench',
+    ]);
+    const results = { js: [], rust: [] };
+    for (let run = 0; run < RUNS; run++) {
+      // implementations are alternated, so they are influenced by the state of the machine in the same way
+      for (const implementation of run % 2 ? ['rust', 'js'] : ['js', 'rust']) {
+        results[implementation].push({ ...(await runDatabase(implementation)), ...(await runSession(implementation)) });
+      }
+    }
+    const table = {};
+    for (const name of Object.keys(results.js[0])) {
+      const [js, rust] = ['js', 'rust'].map(x => median(results[x].map(y => y[name])));
+      const range = x => {
+        const values = results[x].map(y => y[name]);
+        return `${Math.min(...values).toFixed(0)}-${Math.max(...values).toFixed(0)}`;
+      };
+      table[name] = {
+        js: +js.toFixed(1),
+        rust: +rust.toFixed(1),
+        ratio: +(js / rust).toFixed(1),
+        'js range': range('js'),
+        'rust range': range('rust'),
+      };
+    }
+    console.table(table);
+  } finally {
+    psql('postgres', ['-c', `DROP DATABASE ${database} WITH (FORCE)`]);
+  }
+}
+
+main().then(
+  () => process.exit(0),
+  err => {
+    console.error(err);
+    process.exit(1);
+  }
+);

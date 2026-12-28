@@ -46,6 +46,7 @@ const {
 } = require('../utility/hasPermission');
 const { MissingCredentialsError } = require('../utility/exceptions');
 const pipeForkLogs = require('../utility/pipeForkLogs');
+const { startConnectionProcess } = require('../utility/rustSidecar');
 const crypto = require('crypto');
 const loadModelTransform = require('../utility/loadModelTransform');
 const exportDbModelSql = require('../utility/exportDbModelSql');
@@ -242,22 +243,24 @@ module.exports = {
         throw new MissingCredentialsError({ conid, redirectToDbLogin: true });
       }
       const globalSettings = await config.getSettings();
-      const subprocess = fork(
-        global['API_PACKAGE'] || process.argv[1],
-        [
-          '--is-forked-api',
-          '--start-process',
-          'databaseConnectionProcess',
-          ...processArgs.getPassArgs(),
-          // ...process.argv.slice(3),
-        ],
-        {
-          env: {
-            ...process.env,
-            NODE_NO_WARNINGS: globalSettings?.['behaviour.useDiagnosticTools'] === true ? '0' : '1',
-          },
-          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-        }
+      const subprocess = startConnectionProcess('databaseConnectionProcess', connection, () =>
+        fork(
+          global['API_PACKAGE'] || process.argv[1],
+          [
+            '--is-forked-api',
+            '--start-process',
+            'databaseConnectionProcess',
+            ...processArgs.getPassArgs(),
+            // ...process.argv.slice(3),
+          ],
+          {
+            env: {
+              ...process.env,
+              NODE_NO_WARNINGS: globalSettings?.['behaviour.useDiagnosticTools'] === true ? '0' : '1',
+            },
+            stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+          }
+        )
       );
       pipeForkLogs(subprocess);
       const lastClosed = this.closed[`${conid}/${database}`];
