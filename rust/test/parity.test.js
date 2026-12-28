@@ -124,6 +124,165 @@ describe('database process', () => {
       return { results, table: psql(database, ['-c', `SELECT to_regclass('s_${x}')`]) };
     }));
 
+  describe('saving data', () => {
+    const table = { schemaName: 'public', pureName: 'editable' };
+    const dump = () => psql(database, ['-c', 'SELECT * FROM editable ORDER BY id']);
+    const save = (x, changes) =>
+      processes[x].request({
+        msgtype: 'saveTableData',
+        changeSet: { inserts: [], updates: [], deletes: [], ...changes },
+      });
+    const refresh = async x => {
+      const from = processes[x].messages.length;
+      processes[x].send({ msgtype: 'syncModel', isFullRefresh: false });
+      await processes[x].waitFor(m => m.msgtype == 'status' && m.status.name == 'ok', from);
+    };
+    // both implementations change the same data, the table is created again for each of them
+    const compareChanges = callback =>
+      compare(async x => {
+        psql(database, [
+          '-c',
+          `DROP TABLE IF EXISTS editable;
+           CREATE TABLE editable (
+             id serial PRIMARY KEY, name varchar(20) NOT NULL, num numeric(20,4), big int8, bin bytea, js jsonb, js_text json,
+             arr int[], uid uuid, flag bool, created timestamp, created_tz timestamptz, f float8, d date, dep_id int,
+             FOREIGN KEY (dep_id) REFERENCES departments(id) DEFERRABLE INITIALLY DEFERRED
+           );
+           INSERT INTO editable (name, num) VALUES ('first', 1.5), ('second', NULL), ('third', 3)`,
+        ]);
+        await refresh(x);
+        const response = await callback(x);
+        return { response, rows: dump() };
+      });
+
+    test('insert, update and delete', async () => {
+      const { response, rows } = await compareChanges(x =>
+        save(x, {
+          inserts: [
+            {
+              ...table,
+              insertedRowIndex: 0,
+              fields: {
+                name: `it's; "x" \\ $$ é😀`,
+                num: { $decimal: '1234567890.1234' },
+                big: { $bigint: '9223372036854775807' },
+                bin: { $binary: { base64: 'AP8Q' } },
+                js: { a: [1, "b'c", null] },
+                js_text: '{"x": 1}',
+                arr: '{1,2}',
+                uid: 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+                flag: true,
+                created: '2024-01-02T03:04:05.678Z',
+                created_tz: '2024-01-02 03:04:05+02',
+                f: 1e-7,
+                d: '2024-02-29',
+                dep_id: 1,
+              },
+            },
+            { ...table, insertedRowIndex: 1, fields: { id: 100, name: 'line 1;\nline 2', num: null } },
+          ],
+          updates: [{ ...table, condition: { id: 1 }, fields: { name: 'changed', flag: false, num: null } }],
+          deletes: [{ ...table, condition: { id: 2 } }],
+        })
+      );
+      assert.deepEqual(response, {});
+      assert.match(rows, /changed/);
+      assert.match(rows, /9223372036854775807/);
+      assert.doesNotMatch(rows, /second/);
+    });
+
+    test('row without a primary key value', () =>
+      compareChanges(x =>
+        save(x, { updates: [{ ...table, condition: { name: 'second', num: null }, fields: { f: 1 } }] })
+      ));
+
+    test('no changes', () => compareChanges(x => save(x, {})));
+
+    test('all changes are rolled back after an error', async () => {
+      const { response, rows } = await compareChanges(async x => [
+        await save(x, {
+          inserts: [{ ...table, insertedRowIndex: 0, fields: { name: 'new' } }],
+          updates: [{ ...table, condition: { id: 1 }, fields: { name: null } }],
+        }),
+        // connection is not left in the aborted transaction
+        await save(x, { updates: [{ ...table, condition: { id: 3 }, fields: { name: 'after' } }] }),
+      ]);
+      assert.match(response[0].errorMessage, /not-null constraint/);
+      assert.deepEqual(response[1], {});
+      assert.doesNotMatch(rows, /new/);
+      assert.match(rows, /after/);
+    });
+
+    test('error in COMMIT is reported', async () => {
+      // not compared, JS process doesn't wait for COMMIT and reports success
+      const { errorMessage } = await save('rust', {
+        updates: [{ ...table, condition: { id: 1 }, fields: { dep_id: 12345 } }],
+      });
+      assert.match(errorMessage, /foreign key constraint/);
+      assert.doesNotMatch(dump(), /12345/);
+      const { rows } = await processes.rust.request({ msgtype: 'queryData', sql: 'SELECT 1 AS x' });
+      assert.deepEqual(rows, [{ x: 1 }]);
+    });
+
+    test('query result', async () => {
+      // the same checks have different codes in database and session process
+      const withoutCode = ({ errorMessage, ...rest }) => ({
+        ...rest,
+        errorMessage: errorMessage?.replace(/^DBGM-\d+/, ''),
+      });
+      const { response, rows } = await compareChanges(async x => {
+        const saveResult = async (changeSet, sql) =>
+          withoutCode(await processes[x].request({ msgtype: 'saveQueryResultData', changeSet, sql }));
+        const update = { ...table, condition: { id: 1 }, fields: { name: "it's" } };
+        return [
+          await saveResult({ inserts: [], updates: [update], deletes: [] }),
+          await saveResult({ updates: [update] }, 'UPDATE editable SET num = 77 WHERE id = 3'),
+          await saveResult({ inserts: [], updates: [], deletes: [update] }),
+          await saveResult({ updates: [{ ...update, condition: { id: null } }] }),
+          await saveResult({ updates: [{ ...update, fields: { missing: 1 } }] }),
+        ];
+      });
+      assert.deepEqual(response[0], { result: { state: 'ok' } });
+      assert.ok(response.slice(2).every(x => x.errorMessage));
+      assert.match(rows, /it's/);
+      assert.match(rows, /77/);
+    });
+
+    test('sent before the structure is loaded', () =>
+      compareChanges(async x => {
+        const process = new TestProcess(x, 'databaseConnectionProcess');
+        const connected = process.connectDatabase(database);
+        const updates = [{ ...table, condition: { id: 1 }, fields: { name: 'early' } }];
+        const response = await process.request({
+          msgtype: 'saveTableData',
+          changeSet: { inserts: [], updates, deletes: [] },
+        });
+        await connected;
+        await process.close();
+        return response;
+      }));
+
+    test('read only connection', async () => {
+      const { response } = await compareChanges(async x => {
+        const process = new TestProcess(x, 'databaseConnectionProcess', { isReadOnly: true });
+        await process.connectDatabase(database);
+        const deletes = [{ ...table, condition: { id: 1 } }];
+        const res = await process.request({
+          msgtype: 'saveTableData',
+          changeSet: { inserts: [], updates: [], deletes },
+        });
+        await process.close();
+        return res;
+      });
+      assert.match(response.errorMessage, /read-only transaction/);
+    });
+
+    after(async () => {
+      psql(database, ['-c', 'DROP TABLE IF EXISTS editable']);
+      for (const x of implementations) await refresh(x);
+    });
+  });
+
   test('incremental refresh', async () => {
     const steps = [
       'CREATE TABLE added (id int PRIMARY KEY, dep_id int REFERENCES departments(id))',
@@ -252,6 +411,9 @@ test('database refused by the sidecar is opened in JS', async () => {
     const process = new TestProcess('rust', 'databaseConnectionProcess');
     const connected = process.connectDatabase(database);
     const { rows } = await process.request({ msgtype: 'queryData', sql: 'SELECT 1 AS x' });
+    const updates = [{ schemaName: 'public', pureName: 'departments', condition: { id: 2 }, fields: { budget: 5 } }];
+    const saved = await process.request({ msgtype: 'saveTableData', changeSet: { inserts: [], updates, deletes: [] } });
+    assert.deepEqual(saved, {});
     await connected;
     assert.deepEqual(rows, [{ x: 1 }]);
     assert.equal(process.jsForks, 1);

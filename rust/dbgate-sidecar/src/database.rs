@@ -217,7 +217,15 @@ impl DatabaseProcess {
                     .connection
                     .run_script(statements, message["useTransaction"] == json!(true));
                 if res.is_ok() {
-                    ipc::send_response(msgid, json!({}));
+                    let response = &message["response"];
+                    ipc::send_response(
+                        msgid,
+                        if response.is_object() {
+                            response.clone()
+                        } else {
+                            json!({})
+                        },
+                    );
                 }
                 res
             }

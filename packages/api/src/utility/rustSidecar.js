@@ -11,6 +11,8 @@ const requireEngineDriver = require('./requireEngineDriver');
 const pipeForkLogs = require('./pipeForkLogs');
 const { isProApp } = require('./checkLicense');
 const { enrichQueryResultColumns } = require('./queryResultMetadata');
+const { changeSetToSql } = require('dbgate-datalib');
+const { scriptToSql } = require('dbgate-sqltree');
 const { getQueryResultUpdateSql } = require('./queryResultChangeSet');
 
 const logger = getLogger('rustSidecar');
@@ -26,6 +28,8 @@ const NATIVE_DATABASE_MESSAGES = [
   'loadFieldValues',
   'schemaList',
   'runScript',
+  'saveTableData',
+  'saveQueryResultData',
 ];
 
 // Messages describing state of the connection. When JS process is only a helper, these are sent from Rust.
@@ -102,6 +106,8 @@ class RustSidecarProcess extends EventEmitter {
     // messages to be repeated in the replacement process, null when the database is connected
     this.unconfirmedMessages = [];
     this.structure = null;
+    // messages which cannot be translated without the structure
+    this.waitingForStructure = [];
     this.queries = {};
     this.sendQueue = Promise.resolve();
     // log records are received as messages, this stream is only a part of the interface
@@ -150,6 +156,11 @@ class RustSidecarProcess extends EventEmitter {
 
   /** @param {(err?: Error) => void} [callback] */
   send(message, callback = undefined) {
+    if (message.msgtype == 'saveTableData' && !this.structure && !this.jsReplacement) {
+      // other messages don't wait, eg. pings must be delivered when loading of the structure takes long
+      this.waitingForStructure.push([message, callback]);
+      return;
+    }
     // preparing of messages is asynchronous, but order must be kept
     this.sendQueue = this.sendQueue.then(async () => {
       try {
@@ -163,14 +174,27 @@ class RustSidecarProcess extends EventEmitter {
     });
   }
 
+  sendWaitingForStructure() {
+    const waiting = this.waitingForStructure;
+    this.waitingForStructure = [];
+    for (const [message, callback] of waiting) this.send(message, callback);
+  }
+
+  setStructure(structure) {
+    this.structure = structure;
+    this.sendWaitingForStructure();
+  }
+
   async sendCore(message) {
     if (this.jsReplacement) {
       this.jsReplacement.send(message);
       return;
     }
     const { msgtype } = message;
-    if (msgtype == 'connect') this.connectMessage = message;
-    else if (msgtype != 'ping') this.unconfirmedMessages?.push(message);
+    if (msgtype == 'connect') {
+      this.connectMessage = message;
+      if (!this.isSession && message.structure) this.setStructure(message.structure);
+    } else if (msgtype != 'ping') this.unconfirmedMessages?.push(message);
 
     if (!this.isSession) {
       if (!NATIVE_DATABASE_MESSAGES.includes(msgtype)) {
@@ -209,11 +233,24 @@ class RustSidecarProcess extends EventEmitter {
         return message;
       case 'runScript':
         return { ..._.omit(message, ['sql']), sqlItems: this.splitScript(message.sql) };
+      case 'saveTableData': {
+        const { changeSet } = message;
+        const script = this.driver.createSaveChangeSetScript(changeSet, this.structure, () =>
+          changeSetToSql(changeSet, this.structure, this.driver.dialect)
+        );
+        return {
+          msgid: message.msgid,
+          msgtype: 'runScript',
+          useTransaction: true,
+          sqlItems: this.splitScript(scriptToSql(this.driver, script)),
+        };
+      }
       case 'saveQueryResultData':
         return {
           ..._.pick(message, ['msgid', 'autoCommit']),
           msgtype: 'runScript',
           sqlItems: this.splitScript(getQueryResultUpdateSql(this.driver, message.changeSet, message.sql)),
+          response: { result: { state: 'ok' } },
         };
       case 'executeQuery': {
         this.structure = message.dbinfo;
@@ -254,7 +291,7 @@ class RustSidecarProcess extends EventEmitter {
         return;
       }
       case 'structure':
-        this.structure = message.structure;
+        this.setStructure(message.structure);
         break;
       case 'response': {
         const sql = message.sidecarSql ?? this.queries[message.msgid];
@@ -297,6 +334,8 @@ class RustSidecarProcess extends EventEmitter {
     if (this.connectMessage) subprocess.send(this.connectMessage);
     for (const message of this.unconfirmedMessages ?? []) subprocess.send(message);
     this.unconfirmedMessages = null;
+    // JS process waits for the structure itself
+    this.sendWaitingForStructure();
   }
 
   sendToJsHelper(message) {

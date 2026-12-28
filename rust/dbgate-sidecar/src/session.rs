@@ -124,7 +124,7 @@ impl Session<'_> {
                 if !statements.is_empty() && message["autoCommit"] == json!(true) {
                     connection.execute("COMMIT")?;
                 }
-                ipc::send_response(&message["msgid"], json!({ "result": { "state": "ok" } }));
+                ipc::send_response(&message["msgid"], message["response"].clone());
                 Ok(())
             }
             other => {

@@ -80,6 +80,27 @@ async function runScenario(port, useSidecar) {
       orderBy: [{ exprType: 'column', columnName: 'id', direction: 'DESC' }],
     };
     const selected = await call('database-connections/sql-select', { ...db, select });
+    const changeSet = {
+      inserts: [],
+      updates: [{ schemaName: 'public', pureName: 'departments', condition: { id: 2 }, fields: { budget: 20 } }],
+      deletes: [],
+    };
+    const saved = [
+      // endpoint save-table-data needs permissions defined for tables, without them the frontend saves tables in this way
+      await call('database-connections/run-script', {
+        ...db,
+        sql: "UPDATE departments SET name = 'Ops;2' WHERE id = 2;",
+        useTransaction: true,
+      }),
+      await call('database-connections/save-query-result-data', { ...db, changeSet }),
+      await call('database-connections/query-data', {
+        ...db,
+        sql: 'SELECT name, budget FROM departments WHERE id = 2',
+      }),
+    ];
+    const connectionProcesses = () =>
+      childProcesses(server.pid).filter(x => /databaseConnectionProcess|sessionProcess/.test(x));
+    const processesAfterSave = connectionProcesses();
     const preview = await call('database-connections/sql-preview', {
       ...db,
       objects: [{ schemaName: 'public', pureName: 'departments', objectTypeField: 'tables' }],
@@ -101,8 +122,8 @@ async function runScenario(port, useSidecar) {
     const jslid = file.replace('.jsonl.stats', '');
     const rows = await call('jsldata/get-rows', { jslid, offset: 500, limit: 3 });
     const info = await call('jsldata/get-info', { jslid });
-    const processes = childProcesses(server.pid).filter(x => /databaseConnectionProcess|sessionProcess/.test(x));
-    return { results: { structure, query, selected, preview, rows, info }, processes };
+    const processes = connectionProcesses();
+    return { results: { structure, query, selected, saved, preview, rows, info }, processes, processesAfterSave };
   } finally {
     server.kill();
   }
@@ -113,10 +134,16 @@ test('API server gives the same results with the sidecar', async () => {
   try {
     psql(database, ['-f', path.join(__dirname, 'schema.sql')]);
     const port = 20000 + (process.pid % 10000);
-    const [js, rust] = await Promise.all([runScenario(port, false), runScenario(port + 1, true)]);
+    const js = await runScenario(port, false);
+    // both scenarios change the same row
+    psql(database, ['-c', "UPDATE departments SET name = 'Ops', budget = NULL WHERE id = 2"]);
+    const rust = await runScenario(port + 1, true);
     assert.deepEqual(rust.results, js.results);
     assert.equal(js.results.query.rows.length, 5);
     assert.deepEqual(js.results.rows, [{ x: 501 }, { x: 502 }, { x: 503 }]);
+    assert.equal(js.results.saved[2].rows[0].name, 'Ops;2');
+    assert.equal(js.results.saved[2].rows[0].budget.$decimal ?? js.results.saved[2].rows[0].budget, '20.00');
+    assert.equal(rust.processesAfterSave.length, 1, 'JS process is not needed for saving');
     const sidecars = rust.processes.filter(x => x.startsWith(process.env.DBGATE_RUST_SIDECAR));
     assert.equal(sidecars.length, 2, `Processes: ${rust.processes.join('\n')}`);
     assert.ok(js.processes.length >= 2 && js.processes.every(x => x.includes('--is-forked-api')));

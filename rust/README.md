@@ -20,15 +20,15 @@ DBGATE_RUST_SIDECAR=$PWD/target/release/dbgate-sidecar yarn --cwd .. start:api
 `packages/api/src/utility/rustSidecar.js` starts the binary and offers the same interface as a forked process, so
 controllers don't know the difference. Messages are the same as for the Node processes, sent as one JSON per line on
 stdin/stdout. The Node part resolves everything not related to the open connection: decryption of passwords, SSH tunnels,
-splitting of scripts and finding source tables of result columns.
+splitting of scripts, creating SQL from edited data and finding source tables of result columns.
 
 Node processes are still used:
 
 - for connections with a database URL, AWS IAM, client certificates, `PGSSLMODE`, DbGate Cloud, and for sessions in Premium
 - for databases with the `geography` type (PostGIS), the sidecar refuses them after connecting
 - when the sidecar cannot be started
-- as a helper with its own connection, started on the first message which is not implemented in Rust (saving of table data,
-  SQL generator, deploy, chat...). The connection then needs more memory than without the sidecar.
+- as a helper with its own connection, started on the first message which is not implemented in Rust (SQL
+  generator, deploy, chat...). The connection then needs more memory than without the sidecar.
 - for server connections (list of databases, server summary), import and export
 
 ## Tests
