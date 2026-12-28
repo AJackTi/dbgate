@@ -3,7 +3,9 @@
 //! The result has to be the same as what the JS driver produces: pg-types parsers, overrides in
 //! plugins/dbgate-plugin-postgres/src/backend/drivers.js and then JSON.stringify.
 
-use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
+use chrono::{
+    DateTime, Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
+};
 use serde_json::{json, Map, Value};
 
 use crate::rows::{
@@ -277,6 +279,14 @@ fn write_array_item(out: &mut Vec<u8>, array_oid: u32, text: &str) {
     }
 }
 
+/// chrono doesn't return times repeated because of daylight saving in a defined order.
+fn earliest_local_time(time: &NaiveDateTime) -> Option<DateTime<Local>> {
+    match Local.from_local_datetime(time) {
+        LocalResult::Ambiguous(x, y) => Some(x.min(y)),
+        other => other.earliest(),
+    }
+}
+
 /// Port of postgres-date followed by Date.toISOString. Values without time zone are in local time.
 fn parse_js_date(text: &str) -> Option<String> {
     let (text, is_bc) = match text.strip_suffix(" BC") {
@@ -323,7 +333,7 @@ fn parse_js_date(text: &str) -> Option<String> {
     let local = NaiveDateTime::new(date, parsed_time);
     let utc = match offset_seconds {
         Some(offset) => local - chrono::Duration::seconds(offset),
-        None => match Local.from_local_datetime(&local).earliest() {
+        None => match earliest_local_time(&local) {
             Some(value) => value.naive_utc(),
             // time skipped by DST change
             None => (Local

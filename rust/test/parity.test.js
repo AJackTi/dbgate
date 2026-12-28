@@ -4,7 +4,15 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { TestProcess, psql, readJsl, implementations, compare, normalizeSessionMessages } = require('./harness');
+const {
+  TestProcess,
+  psql,
+  readJsl,
+  implementations,
+  compare,
+  normalizeSessionMessages,
+  childEnv,
+} = require('./harness');
 const { sampleSelects } = require('./selects');
 
 const database = `sidecar_test_${process.pid}`;
@@ -547,4 +555,27 @@ describe('session process', () => {
   });
 
   test('JS process is not used', () => assert.equal(processes.rust.jsForks, 0));
+});
+
+test('arrays of local times around changes of daylight saving time', async () => {
+  const originalZone = process.env.TZ;
+  childEnv.TZ = process.env.TZ = 'America/New_York';
+  try {
+    const { rows } = await compare(async implementation => {
+      const connection = new TestProcess(implementation, 'databaseConnectionProcess');
+      await connection.connectDatabase(database);
+      const sql = `SELECT '{2024-11-03 00:30,2024-11-03 01:30,2024-11-03 02:30,2024-03-10 02:30}'::timestamp[] AS x`;
+      const res = await connection.request({ msgtype: 'queryData', sql });
+      await connection.close();
+      return res;
+    });
+    assert.equal(rows[0].x[1], '2024-11-03T05:30:00.000Z');
+  } finally {
+    if (originalZone == null) {
+      delete process.env.TZ;
+      delete childEnv.TZ;
+    } else {
+      childEnv.TZ = process.env.TZ = originalZone;
+    }
+  }
 });

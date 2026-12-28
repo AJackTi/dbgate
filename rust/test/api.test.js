@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
-const { psql, connection: postgresConnection, mysqlServers, sqlite, childEnv, root } = require('./harness');
+const { psql, connection: postgresConnection, mysqlServers, mssql, sqlite, childEnv, root } = require('./harness');
 
 const database = `sidecar_api_test_${process.pid}`;
 
@@ -62,6 +62,28 @@ const sqliteDatabase = {
   async drop() {
     sqliteClient.close();
     fs.rmSync(sqliteDirectory, { recursive: true });
+  },
+};
+
+let mssqlClient;
+const mssqlDatabase = {
+  name: 'mssql',
+  connection: mssql?.connection,
+  schemaName: 'dbo',
+  sessionSql: 'SELECT TOP 1000 row_number() OVER (ORDER BY object_id, column_id) AS x FROM sys.all_columns ORDER BY 1',
+  async create() {
+    const master = await mssql.connectClient();
+    await master.run(`CREATE DATABASE ${database}`);
+    master.close();
+    mssqlClient = await mssql.connectClient(database);
+    await mssqlClient.run(fs.readFileSync(path.join(__dirname, 'schema-mssql.sql'), 'utf-8'));
+  },
+  run: sql => mssqlClient.run(sql),
+  async drop() {
+    mssqlClient.close();
+    const master = await mssql.connectClient();
+    await master.run(`ALTER DATABASE ${database} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE ${database}`);
+    master.close();
   },
 };
 
@@ -246,7 +268,8 @@ async function runScenario({ connection, schemaName, sessionSql, databaseName, e
   }
 }
 
-[postgres, ...mysqlServers.map(mysqlDatabase), sqliteDatabase].forEach((server, index) => {
+const databases = [postgres, ...mysqlServers.map(mysqlDatabase), sqliteDatabase, ...(mssql ? [mssqlDatabase] : [])];
+databases.forEach((server, index) => {
   test(`API server gives the same results with the sidecar: ${server.name}`, async () => {
     await server.create();
     try {

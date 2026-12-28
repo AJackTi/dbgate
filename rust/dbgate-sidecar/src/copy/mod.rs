@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::db::{self, ConnectFailure, DbError, Driver};
+use crate::mssql::js_values::{time_zone_samples, LocalInfo};
 use crate::mssql::{self, bulk::JsConversions};
 use crate::sqltree::Dialect;
 use crate::{ipc, rows};
@@ -91,6 +92,12 @@ impl Parent {
 
     /// Results of functions which depend on the JS engine, keys of `values` are JSON tokens.
     fn convert_dates(&mut self, mut values: JsConversions) -> Result<JsConversions, CopyError> {
+        if values.needs_zone {
+            let samples: Vec<i64> = time_zone_samples().collect();
+            let locals = self.convert_locals(&samples)?;
+            let mut pairs = samples.iter().zip(locals);
+            values.has_same_zone = Some(pairs.all(|x| LocalInfo::new(*x.0) == x.1));
+        }
         let times: Vec<_> = values.times.iter_mut().collect();
         let texts: Vec<_> = values.texts.iter_mut().collect();
         let input = |token: &[u8]| -> Value {
@@ -112,7 +119,25 @@ impl Parent {
                 .unwrap_or_default()
                 .to_string();
         }
+        if !values.locals.is_empty() {
+            let keys: Vec<i64> = values.locals.keys().copied().collect();
+            let locals = self.convert_locals(&keys)?;
+            values.locals = keys.into_iter().zip(locals).collect();
+        }
         Ok(values)
+    }
+
+    fn convert_locals(&mut self, times: &[i64]) -> Result<Vec<LocalInfo>, CopyError> {
+        let reply = self.request(json!({ "msgtype": "copyConvertDates", "locals": times }))?;
+        let locals = reply["locals"].as_array().map_or(&[][..], Vec::as_slice);
+        if locals.len() != times.len() {
+            return Err(CopyError::text("DBGM-00000 Invalid conversion of dates"));
+        }
+        let parse = |x: &Value| LocalInfo {
+            offset_minutes: x[0].as_f64().unwrap_or(0.0) as i16,
+            year: x[1].as_i64().unwrap_or(0) as i32,
+        };
+        Ok(locals.iter().map(parse).collect())
     }
 
     fn prepare(&mut self, header: &Value) -> Result<Value, CopyError> {
