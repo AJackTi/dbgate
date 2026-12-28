@@ -22,6 +22,7 @@ function startRunner(implementation) {
     ...childEnv,
     WORKSPACE_DIR: file(`workspace-${implementation}`),
     ALLOW_CONNECTION_FROM_ENV_VARIABLES: '1',
+    TEST_PLUGINS: 'xml',
   };
   fs.mkdirSync(env.WORKSPACE_DIR);
   if (implementation == 'js') delete env.DBGATE_RUST_SIDECAR;
@@ -122,6 +123,7 @@ describe('MongoDB copy', { skip }, () => {
     ['sqlDataWriter', { dataName: 'table' }],
     ['csv.writer', {}],
     ['csv.writer', { delimiter: ';', quoted: true }],
+    ['xml.writer', {}],
   ];
 
   for (const [name, props] of WRITERS) {
@@ -151,7 +153,7 @@ describe('MongoDB copy', { skip }, () => {
             writer: [name, props],
             options,
           },
-          { sidecars: props.jsonStyle == 'object' ? 0 : 1 }
+          { sidecars: props.jsonStyle == 'object' || name == 'xml.writer' ? 0 : 1 }
         ));
     }
   }

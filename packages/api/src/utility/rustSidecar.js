@@ -15,6 +15,7 @@ const { changeSetToSql } = require('dbgate-datalib');
 const { scriptToSql } = require('dbgate-sqltree');
 const { getQueryResultUpdateSql } = require('./queryResultChangeSet');
 const { getRustSidecarPath } = require('./rustSidecarPath');
+const { getClickhouseOptions } = require('./rustClickhouse');
 
 const logger = getLogger('rustSidecar');
 
@@ -41,6 +42,7 @@ const MONGO_ENGINE = 'mongo@dbgate-plugin-mongo';
 const POSTGRES_ENGINE = 'postgres@dbgate-plugin-postgres';
 const MSSQL_ENGINE = 'mssql@dbgate-plugin-mssql';
 const ORACLE_ENGINE = 'oracle@dbgate-plugin-oracle';
+const CLICKHOUSE_ENGINE = 'clickhouse@dbgate-plugin-clickhouse';
 const SUPPORTED_ENGINES = [
   POSTGRES_ENGINE,
   'mysql@dbgate-plugin-mysql',
@@ -49,16 +51,24 @@ const SUPPORTED_ENGINES = [
   MSSQL_ENGINE,
   MONGO_ENGINE,
   ORACLE_ENGINE,
+  CLICKHOUSE_ENGINE,
 ];
 
 // Messages describing state of the connection. When JS process is only a helper, these are sent from Rust.
 const CONNECTION_STATE_MESSAGES = ['status', 'structure', 'structureTime', 'version', 'ping'];
 
+function isSupportedClickhouse(connection) {
+  // the JS driver ignores the SSH tunnel, scripts are refused for read-only connections in the JS process
+  return !connection.useSshTunnel && !connection.isReadOnly && !!getClickhouseOptions(decryptConnection(connection));
+}
+
 function isSupportedConnection(processName, connection) {
   return (
     SUPPORTED_ENGINES.includes(connection?.engine) &&
-    // the sidecar itself refuses connection strings, which it doesn't support
-    (!connection.useDatabaseUrl || (connection.engine == MONGO_ENGINE && !connection.useSshTunnel)) &&
+    // the sidecar itself refuses connection strings of MongoDB, which it doesn't support
+    (connection.engine == CLICKHOUSE_ENGINE
+      ? isSupportedClickhouse(connection)
+      : !connection.useDatabaseUrl || (connection.engine == MONGO_ENGINE && !connection.useSshTunnel)) &&
     connection.authType != 'awsIam' &&
     !connection.sslCertFile &&
     !connection.sslKeyFile &&
@@ -119,6 +129,10 @@ async function resolveConnection(connection, driver, getSshTunnel) {
       time,
       -new Date(time).getTimezoneOffset(),
     ]);
+  }
+
+  if (connection.engine == CLICKHOUSE_ENGINE) {
+    return { ...resolved, clickhouse: getClickhouseOptions(decrypted) };
   }
 
   if (connection.useSshTunnel) {

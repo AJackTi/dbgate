@@ -22,6 +22,7 @@ const DIALECTS = {
   'sqlite@dbgate-plugin-sqlite': 'sqlite',
   'mssql@dbgate-plugin-mssql': 'mssql',
   'oracle@dbgate-plugin-oracle': 'oracle',
+  'clickhouse@dbgate-plugin-clickhouse': 'clickhouse',
 };
 
 const isUtf8 = ({ encoding }) => ['utf-8', 'utf8'].includes(encoding?.toLowerCase());
@@ -310,8 +311,8 @@ async function runNativeCopy(input, output, { columns, reporter }) {
   if (reader.type == 'csv') sidecarReader.header = !!reader.header;
   if (reader.type == 'query' || reader.type == 'document') {
     const isDocument = requireEngineDriver(reader.connection).databaseEngineTypes?.includes('document');
-    // names of properties can be created from instances of BSON classes
-    if (reader.query && writer.jsonStyle == 'object') return false;
+    // names of properties and texts in XML are created from instances of BSON classes
+    if (reader.query && (writer.jsonStyle == 'object' || writer.type == 'xml')) return false;
     const sql = isDocument ? getDocumentRequest(reader) : reader.sql;
     const connection = sql != null && (await resolveCopyConnection(reader));
     if (!connection) return false;

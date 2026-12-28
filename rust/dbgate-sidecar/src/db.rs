@@ -9,7 +9,7 @@ use crate::ipc;
 use crate::mssql::bulk::BulkTable;
 use crate::sqltree::Dialect;
 use crate::tls::TlsOptions;
-use crate::{mongo, mssql, mysql, oracle, pg, sqlite};
+use crate::{clickhouse, mongo, mssql, mysql, oracle, pg, sqlite};
 
 /// Error or notice sent by the server.
 #[derive(Debug, Clone, Default)]
@@ -161,6 +161,10 @@ pub trait Driver: Send {
     fn runs_scripts_in_transaction(&self) -> bool {
         false
     }
+    /// When it is false, a transaction requested for a script is ignored.
+    fn supports_script_transactions(&self) -> bool {
+        true
+    }
     /// Sets level which was already checked.
     fn isolation_level_sql(&self, level: &str) -> String;
 
@@ -234,7 +238,8 @@ impl dyn Driver {
         statements: &[Value],
         use_transaction: bool,
     ) -> Result<(), DbError> {
-        let use_transaction = use_transaction || self.runs_scripts_in_transaction();
+        let use_transaction = (use_transaction || self.runs_scripts_in_transaction())
+            && self.supports_script_transactions();
         let transaction = self.transaction_sql();
         if use_transaction {
             self.execute(transaction.begin)?;
@@ -306,6 +311,9 @@ pub fn open(connection: &Value) -> Result<Box<dyn Driver>, ConnectFailure> {
             mysql::driver::MARIADB_ENGINE,
         )?),
         sqlite::driver::ENGINE => Box::new(sqlite::driver::SqliteDriver::open(connection)?),
+        clickhouse::driver::ENGINE => {
+            Box::new(clickhouse::driver::ClickhouseDriver::open(connection))
+        }
         mssql::driver::ENGINE => Box::new(mssql::driver::MssqlDriver::open(connection)?),
         mongo::driver::ENGINE => Box::new(mongo::driver::MongoDriver::open(connection)?),
         oracle::driver::ENGINE => Box::new(oracle::driver::OracleDriver::open(connection)?),

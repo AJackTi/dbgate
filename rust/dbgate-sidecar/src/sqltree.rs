@@ -12,6 +12,7 @@ pub enum Dialect {
     Sqlite,
     Mssql,
     Oracle,
+    Clickhouse,
 }
 
 impl Dialect {
@@ -20,6 +21,9 @@ impl Dialect {
             Dialect::Postgres | Dialect::Oracle => format!("\"{}\"", name.replace('"', "\"\"")),
             Dialect::Sqlite if !name.contains(']') => format!("[{name}]"),
             Dialect::Mssql => format!("[{}]", name.replace(']', "]]")),
+            Dialect::Clickhouse => {
+                format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+            }
             Dialect::Mysql | Dialect::Sqlite => format!("`{}`", name.replace('`', "``")),
         }
     }
@@ -33,7 +37,7 @@ impl Dialect {
                 let prefix = if is_national(value) { "N" } else { "" };
                 format!("{prefix}'{}'", value.replace('\'', "''"))
             }
-            Dialect::Mysql => {
+            Dialect::Mysql | Dialect::Clickhouse => {
                 format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
             }
         }
@@ -163,6 +167,7 @@ impl Dumper {
             Dialect::Sqlite => format!("x'{hex}'"),
             Dialect::Mssql => format!("0x{hex}"),
             Dialect::Oracle => format!("HEXTORAW('{hex}')"),
+            Dialect::Clickhouse => "NULL".to_string(),
         });
     }
 
@@ -440,6 +445,7 @@ impl Dumper {
             Dialect::Sqlite => return self.transform_sqlite(transform, expr),
             Dialect::Mssql => return self.transform_mssql(transform, expr),
             Dialect::Oracle => return self.transform_oracle(transform, expr),
+            Dialect::Clickhouse => return self.expression(expr),
         }
         let (before, after) = match transform {
             "GROUP:YEAR" | "YEAR" => ("EXTRACT(YEAR FROM ".to_string(), ")"),

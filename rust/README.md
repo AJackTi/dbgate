@@ -1,6 +1,6 @@
 # Rust sidecar (prototype)
 
-Experimental replacement of the Node processes holding PostgreSQL, MySQL, MariaDB, SQLite, SQL Server, Oracle and MongoDB
+Experimental replacement of the Node processes holding PostgreSQL, MySQL, MariaDB, SQLite, SQL Server, Oracle, MongoDB and ClickHouse
 connections (`databaseConnectionProcess` and `sessionProcess` in `packages/api/src/proc`), of copying data in import and
 export, and of reading data files for the data grid.
 The API server, frontend and all other database engines are unchanged.
@@ -41,18 +41,21 @@ controllers don't know the difference. Messages are the same as for the Node pro
 stdin/stdout. The Node part resolves everything not related to the open connection: decryption of passwords, SSH tunnels,
 splitting of scripts, creating SQL from edited data and finding source tables of result columns.
 
-Each database has its own module (`src/pg`, `src/mysql`, `src/sqlite`, `src/mssql`, `src/oracle`, `src/mongo`) implementing the
+Each database has its own module (`src/pg`, `src/mysql`, `src/sqlite`, `src/mssql`, `src/oracle`, `src/mongo`,
+`src/clickhouse`) implementing the
 `Driver` trait from `src/db.rs`. Catalog queries are included from the JS plugins during the build, so there is only one copy of
 them.
 
 Node processes are still used:
 
-- for connections with a database URL (except of MongoDB), AWS IAM, client certificates, `PGSSLMODE`, DbGate Cloud, and for
+- for connections with a database URL (except of MongoDB and ClickHouse), AWS IAM, client certificates, `PGSSLMODE`, DbGate Cloud, and for
   sessions in Premium
 - for socket connections on Windows
 - for SQL Server: named instances, the `msnodesqlv8` driver, Windows and Microsoft Entra authentication
 - for Oracle: thick mode, SID, columns with objects, cursors or `BFILE`
-- for MongoDB: `mongodb+srv`, more hosts, mongos, secondaries, unknown URL options
+- for MongoDB: `mongodb+srv`, more hosts, mongos, secondaries, unknown URL options, export of the data grid to XML
+- for ClickHouse: read-only connections, SSH tunnels, a proxy from environment variables, unknown URL parameters
+- for Redis and the other databases
 - for databases with the `geography` type (PostGIS), the sidecar refuses them after connecting
 - when the sidecar cannot be started
 - as a helper with its own connection, started on the first message which is not implemented in Rust (SQL
@@ -118,6 +121,8 @@ These are errors of the Node processes, which are not repeated:
 - Oracle: a query which fails during an export is reported
 - MongoDB: exports are complete, the Node process can lose rows
 - MongoDB: import of no rows or of a multiple of 101 rows succeeds, invalid values are reported
+- ClickHouse: 64-bit integers and decimals keep their exact value
+- ClickHouse: errors in the middle of a result and failed inserts are reported, names of imported tables are quoted
 - MongoDB: documents with regular expressions valid only in PCRE are shown
 
 Other differences in import and export:
@@ -154,6 +159,7 @@ Other servers:
 - SQL Server: `MSSQL_HOST`, `MSSQL_PORT`, `MSSQL_USER`, `MSSQL_PASSWORD`, the user must be able to create databases
 - Oracle: `ORACLE_HOST`, `ORACLE_PORT`, `ORACLE_SERVICE`, `ORACLE_USER`, `ORACLE_PASSWORD`, the user must be able to create users
 - MongoDB: `MONGO_HOST`, `MONGO_PORT`, optional `MONGO_USER`, `MONGO_PASSWORD` and `MONGO_CA_FILE`
+- ClickHouse: `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT` (HTTP), `CLICKHOUSE_PASSWORD`
 
 SSL is tested when it is enabled on the server, `TEST_SSL_CA_FILE` is the CA of a server certificate issued for `localhost`.
 With `API_BUNDLE=<absolute path>/packages/api/dist/bundle.js`, the Node processes are started from the production build. This should be

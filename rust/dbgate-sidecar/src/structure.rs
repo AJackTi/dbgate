@@ -187,6 +187,8 @@ pub fn object_id(item: &Value) -> Option<String> {
 fn objects_by_id<'a>(structure: &'a Value, field: &str) -> HashMap<String, &'a Value> {
     objects(structure, field)
         .iter()
+        // the first object is used when IDs are not unique
+        .rev()
         .filter_map(|x| Some((object_id(x)?, x)))
         .collect()
 }

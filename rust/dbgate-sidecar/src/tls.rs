@@ -92,6 +92,17 @@ impl ServerCertVerifier for RelaxedVerifier {
     }
 }
 
+/// Certificates from the variable used also by Node, a file which cannot be read is ignored there too.
+fn add_extra_roots(roots: &mut RootCertStore) {
+    let Some(file) = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|x| !x.is_empty()) else {
+        return;
+    };
+    let certificates = std::fs::read(file).unwrap_or_default();
+    for certificate in CertificateDer::pem_slice_iter(&certificates).map_while(Result::ok) {
+        let _ = roots.add(certificate);
+    }
+}
+
 pub fn create_tls_connection(host: &str, options: &TlsOptions) -> Result<ClientConnection, String> {
     // deprecated only for missing post-quantum algorithms, aws-lc-rs is harder to cross-compile
     #[allow(deprecated)]
@@ -115,7 +126,10 @@ pub fn create_tls_connection(host: &str, options: &TlsOptions) -> Result<ClientC
                     roots.add(cert).map_err(|e| e.to_string())?;
                 }
             }
-            None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+            None => {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                add_extra_roots(&mut roots);
+            }
         }
         let verifier =
             WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())

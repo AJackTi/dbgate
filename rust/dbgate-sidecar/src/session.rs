@@ -13,6 +13,7 @@ use crate::db::{
 };
 use crate::ipc;
 use crate::jsl::JslWriter;
+use crate::sqltree::Dialect;
 use crate::watchdog::Watchdog;
 
 const ALIVE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -206,6 +207,12 @@ impl Session<'_> {
                     if let Some(offset) = fields.get("offset") {
                         info["offset"] = offset.clone();
                     }
+                }
+                // undefined in the JS driver, others use null
+                if let (None, Dialect::Clickhouse, Value::Object(info)) =
+                    (line, connection.dialect(), &mut info)
+                {
+                    info.shift_remove("line");
                 }
                 send_info(info);
             }
@@ -439,8 +446,13 @@ struct ReaderHandler<'a> {
 }
 
 impl ResultHandler for ReaderHandler<'_> {
-    fn recordset(&mut self, columns: &Value, _include_engine: bool) {
-        let header = json!({ "__isStreamHeader": true, "engine": self.engine, "columns": columns });
+    fn recordset(&mut self, columns: &Value, include_engine: bool) {
+        let engine = include_engine.then(|| json!(self.engine));
+        let header = crate::structure::object([
+            ("__isStreamHeader", Some(json!(true))),
+            ("engine", engine),
+            ("columns", Some(columns.clone())),
+        ]);
         if self.writer.is_some() {
             // headers of other results are stored as rows, like in JS
             return self.row(&HeaderRow(&header));

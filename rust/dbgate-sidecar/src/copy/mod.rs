@@ -4,6 +4,7 @@
 mod csv;
 mod formats;
 pub mod json;
+mod json_rows;
 mod readers;
 pub mod sql;
 pub mod writers;
@@ -20,8 +21,9 @@ use crate::mongo::writer::CollectionWriter;
 use crate::mssql::js_values::{time_zone_samples, LocalInfo};
 use crate::mssql::{self, bulk::JsConversions};
 use crate::sqltree::Dialect;
-use crate::{ipc, rows};
+use crate::{clickhouse, ipc, rows};
 use json::Fields;
+use json_rows::JsonRowsWriter;
 use readers::{Message, Reader};
 use writers::{
     BulkTableWriter, ColumnMap, CsvWriter, JsonLinesWriter, JsonWriter, SqlWriter, TableWriter,
@@ -219,6 +221,7 @@ fn open_writer<'a>(
             let driver = open_connection(&options["connection"])?;
             match driver.dialect() {
                 Dialect::Mssql => Box::new(BulkTableWriter::new(driver, parent)),
+                Dialect::Clickhouse => Box::new(JsonRowsWriter::new(driver, parent)),
                 _ => Box::new(TableWriter::new(driver, parent)),
             }
         }
@@ -322,9 +325,10 @@ fn needs_finished_reader(reader: &Value, writer: &Value) -> Result<bool, CopyErr
 fn copy(options: &Value, parent: &mut Parent) -> Result<(), CopyError> {
     let reader_options = &options["reader"];
     let writer_options = &options["writer"];
-    let is_json = matches!(writer_options["type"].as_str(), Some("json" | "jsonl" | "collection"))
+    let is_json = (matches!(writer_options["type"].as_str(), Some("json" | "jsonl" | "collection"))
         // values are also used as names of properties
-        && writer_options["jsonStyle"] != "object";
+        && writer_options["jsonStyle"] != "object")
+        || writer_options["connection"]["engine"] == clickhouse::driver::ENGINE;
     rows::keep_js_values(!is_json);
 
     let mut reader_options = reader_options.clone();

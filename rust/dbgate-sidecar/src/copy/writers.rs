@@ -21,7 +21,7 @@ const FILE_BUFFER_SIZE: usize = 256 * 1024;
 /// Rows used for finding columns, when they are not in the header
 const INFER_STRUCTURE_ROWS: usize = 100;
 /// Rows inserted at once by the JS implementation
-const ROWS_PER_INSERT: usize = 101;
+pub const ROWS_PER_INSERT: usize = 101;
 /// Limits of a bigger statement, which is used if it has the same result. When it fails, it is split to the same
 /// statements as in the JS implementation.
 const MAX_ROWS_PER_INSERT: usize = 20 * ROWS_PER_INSERT;
@@ -223,6 +223,7 @@ impl Writer for SqlWriter<'_> {
                     "sqlite" => Some(Dialect::Sqlite),
                     "mssql" => Some(Dialect::Mssql),
                     "oracle" => Some(Dialect::Oracle),
+                    "clickhouse" => Some(Dialect::Clickhouse),
                     _ => None,
                 },
                 table: reply["table"].as_str().unwrap_or_default().to_string(),
