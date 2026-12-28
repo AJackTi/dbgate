@@ -5,8 +5,8 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;
 
 use super::json::{get_property, unescape};
-use crate::rows::OBJECT_MARK;
-use crate::sqltree::{strip_time_zone, Dialect};
+use crate::rows::{DATE_MARK, OBJECT_MARK};
+use crate::sqltree::{is_national, strip_time_zone, Dialect};
 
 /// The same as `atob`
 const BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -20,6 +20,9 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
 pub type OutputDialect = Option<Dialect>;
 
 pub fn write_string(out: &mut Vec<u8>, dialect: OutputDialect, text: &str) {
+    if dialect == Some(Dialect::Mssql) && is_national(text) {
+        out.push(b'N');
+    }
     out.push(b'\'');
     for &byte in text.as_bytes() {
         match (byte, dialect) {
@@ -36,6 +39,7 @@ fn write_bytes(out: &mut Vec<u8>, dialect: OutputDialect, bytes: impl Iterator<I
         Some(Dialect::Postgres) => (b"e'\\\\x", b"'"),
         Some(Dialect::Mysql) => (b"unhex('", b"')"),
         Some(Dialect::Sqlite) => (b"x'", b"'"),
+        Some(Dialect::Mssql) => (b"0x", b""),
         None => return out.extend_from_slice(b"NULL"),
     };
     out.extend_from_slice(start);
@@ -76,6 +80,7 @@ pub fn write_value(
                 write_string(out, dialect, &text);
             }
         }
+        DATE_MARK => write_string(out, dialect, &unescape(&token[1..])),
         // also undefined, instances of classes are not supported by SqlDumper
         b'n' | b'u' | OBJECT_MARK => out.extend_from_slice(b"NULL"),
         b't' | b'f' if dialect == Some(Dialect::Postgres) => out.extend_from_slice(token),
@@ -88,21 +93,36 @@ pub fn write_value(
     Ok(())
 }
 
+fn buffer_data(token: &[u8]) -> Option<impl Iterator<Item = u8>> {
+    get_property(token, "type").filter(|x| *x == b"\"Buffer\"")?;
+    let data = get_property(token, "data").filter(|x| x[0] == b'[')?;
+    let bytes: Vec<serde_json::Value> = serde_json::from_slice(data).unwrap_or_default();
+    Some(bytes.into_iter().map(|x| x.as_u64().unwrap_or(0) as u8))
+}
+
+fn decode_base64(token: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    let mut encoded = Vec::from(token);
+    encoded.retain(|x| !x.is_ascii_whitespace() && *x != b'"');
+    BASE64.decode(encoded)
+}
+
+/// Content of a binary value
+pub fn binary_value(token: &[u8]) -> Option<Vec<u8>> {
+    if let Some(bytes) = buffer_data(token) {
+        return Some(bytes.collect());
+    }
+    let encoded = get_property(get_property(token, "$binary")?, "base64")?;
+    decode_base64(encoded).ok().filter(|_| encoded[0] == b'"')
+}
+
 fn write_object(out: &mut Vec<u8>, dialect: OutputDialect, token: &[u8]) -> Result<(), String> {
-    if get_property(token, "type") == Some(b"\"Buffer\"") {
-        if let Some(data) = get_property(token, "data").filter(|x| x[0] == b'[') {
-            let bytes: Vec<serde_json::Value> = serde_json::from_slice(data).unwrap_or_default();
-            let bytes = bytes.iter().map(|x| x.as_u64().unwrap_or(0) as u8);
-            write_bytes(out, dialect, bytes);
-            return Ok(());
-        }
+    if let Some(bytes) = buffer_data(token) {
+        write_bytes(out, dialect, bytes);
+        return Ok(());
     }
     let base64 = get_property(token, "$binary").and_then(|x| get_property(x, "base64"));
     if let Some(encoded) = base64.filter(|x| is_truthy(x)) {
-        let mut encoded = Vec::from(encoded);
-        encoded.retain(|x| !x.is_ascii_whitespace() && *x != b'"');
-        let bytes = BASE64
-            .decode(encoded)
+        let bytes = decode_base64(encoded)
             .map_err(|_| "The string to be decoded is not correctly encoded.")?;
         write_bytes(out, dialect, bytes.into_iter());
         return Ok(());

@@ -10,6 +10,7 @@ pub enum Dialect {
     Postgres,
     Mysql,
     Sqlite,
+    Mssql,
 }
 
 impl Dialect {
@@ -17,6 +18,7 @@ impl Dialect {
         match self {
             Dialect::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
             Dialect::Sqlite if !name.contains(']') => format!("[{name}]"),
+            Dialect::Mssql => format!("[{}]", name.replace(']', "]]")),
             Dialect::Mysql | Dialect::Sqlite => format!("`{}`", name.replace('`', "``")),
         }
     }
@@ -24,11 +26,20 @@ impl Dialect {
     pub fn quote_string(self, value: &str) -> String {
         match self {
             Dialect::Postgres | Dialect::Sqlite => format!("'{}'", value.replace('\'', "''")),
+            Dialect::Mssql => {
+                let prefix = if is_national(value) { "N" } else { "" };
+                format!("{prefix}'{}'", value.replace('\'', "''"))
+            }
             Dialect::Mysql => {
                 format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
             }
         }
     }
+}
+
+/// Characters which need N prefix in SQL Server
+pub fn is_national(value: &str) -> bool {
+    value.chars().any(|x| x > '\u{ff}')
 }
 
 pub fn select_to_sql(select: &Value, dialect: Dialect) -> Result<String, String> {
@@ -126,6 +137,7 @@ impl Dumper {
             Dialect::Postgres => format!("e'\\\\x{hex}'"),
             Dialect::Mysql => format!("unhex('{hex}')"),
             Dialect::Sqlite => format!("x'{hex}'"),
+            Dialect::Mssql => format!("0x{hex}"),
         });
     }
 
@@ -205,6 +217,10 @@ impl Dumper {
         if is_truthy(&cmd["distinct"]) {
             self.put("DISTINCT ");
         }
+        let has_top = self.dialect == Dialect::Mssql;
+        if has_top && is_truthy(&cmd["topRecords"]) {
+            self.put(&format!("TOP {} ", js_to_string(&cmd["topRecords"])));
+        }
         if is_truthy(&cmd["selectAll"]) {
             self.put("* ");
         }
@@ -256,14 +272,14 @@ impl Dumper {
             self.new_line();
         }
         if is_truthy(&cmd["range"]) {
-            let range = &cmd["range"];
-            self.put(&format!(
-                "LIMIT {} OFFSET {} ",
-                js_to_string(&range["limit"]),
-                js_to_string(&range["offset"])
-            ));
+            let limit = js_to_string(&cmd["range"]["limit"]);
+            let offset = js_to_string(&cmd["range"]["offset"]);
+            self.put(&match self.dialect {
+                Dialect::Mssql => format!("OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"),
+                _ => format!("LIMIT {limit} OFFSET {offset} "),
+            });
         }
-        if is_truthy(&cmd["topRecords"]) {
+        if !has_top && is_truthy(&cmd["topRecords"]) {
             self.put(&format!("LIMIT {} ", js_to_string(&cmd["topRecords"])));
         }
         Ok(())
@@ -383,6 +399,7 @@ impl Dumper {
             Dialect::Postgres => {}
             Dialect::Mysql => return self.transform_mysql(transform, expr),
             Dialect::Sqlite => return self.transform_sqlite(transform, expr),
+            Dialect::Mssql => return self.transform_mssql(transform, expr),
         }
         let (before, after) = match transform {
             "GROUP:YEAR" | "YEAR" => ("EXTRACT(YEAR FROM ".to_string(), ")"),
@@ -428,6 +445,54 @@ impl Dumper {
         self.put(before);
         self.expression(expr)?;
         self.put(after);
+        Ok(())
+    }
+
+    fn transform_mssql(&mut self, transform: &str, expr: &Value) -> DumpResult {
+        // expression is put between the parts
+        let parts: &[&str] = match transform {
+            "GROUP:YEAR" | "YEAR" => &["DATEPART(YEAR, ", ")"],
+            "MONTH" => &["DATEPART(MONTH, ", ")"],
+            "DAY" => &["DATEPART(DAY, ", ")"],
+            "GROUP:MONTH" => &[
+                "CONVERT(VARCHAR(100), DATEPART(YEAR, ",
+                ")) + '-' + right('0' + CONVERT(VARCHAR(100), DATEPART(MONTH, ",
+                ")), 2)",
+            ],
+            "GROUP:DAY" => &[
+                "CONVERT(VARCHAR(100), DATEPART(YEAR, ",
+                ")) + '-' + RIGHT('0' + CONVERT(VARCHAR(100), DATEPART(MONTH, ",
+                ")), 2)+'-' + RIGHT('0' + CONVERT(VARCHAR(100), DATEPART(DAY, ",
+                ")), 2)",
+            ],
+            "TRUNC:YEAR" => &["CONVERT(VARCHAR(19), DATEFROMPARTS(YEAR(", "), 1, 1), 120)"],
+            "TRUNC:MONTH" => &[
+                "CONVERT(VARCHAR(19), DATEFROMPARTS(YEAR(",
+                "), MONTH(",
+                "), 1), 120)",
+            ],
+            "TRUNC:WEEK" => &[
+                "CONVERT(VARCHAR(19), DATEADD(DAY, -((DATEPART(WEEKDAY, ",
+                ") + @@DATEFIRST - 2) % 7), CAST(",
+                " AS DATE)), 120)",
+            ],
+            "TRUNC:DAY" => &["CONVERT(VARCHAR(19), CAST(", " AS DATE), 120)"],
+            "TRUNC:HOUR" => &[
+                "CONVERT(VARCHAR(19), DATEADD(HOUR, DATEDIFF(HOUR, 0, ",
+                "), 0), 120)",
+            ],
+            "TRUNC:MINUTE" => &[
+                "CONVERT(VARCHAR(19), DATEADD(MINUTE, DATEDIFF(MINUTE, 0, ",
+                "), 0), 120)",
+            ],
+            _ => &["", ""],
+        };
+        for (index, part) in parts.iter().enumerate() {
+            if index > 0 {
+                self.expression(expr)?;
+            }
+            self.put(part);
+        }
         Ok(())
     }
 
@@ -477,15 +542,19 @@ impl Dumper {
                 self.expression(expr)?;
                 self.put(" IS NOT NULL");
             }
-            "isEmpty" => {
-                self.put("TRIM(");
+            kind @ ("isEmpty" | "isNotEmpty") => {
+                let data_type = expr["dataType"].as_str().unwrap_or_default().to_lowercase();
+                // these types cannot be used in TRIM
+                let uses_length = self.dialect == Dialect::Mssql
+                    && ["text", "ntext", "image"].contains(&data_type.as_str());
+                self.put(if uses_length { "DATALENGTH(" } else { "TRIM(" });
                 self.expression(expr)?;
-                self.put(") = ''");
-            }
-            "isNotEmpty" => {
-                self.put("TRIM(");
-                self.expression(expr)?;
-                self.put(") <> ''");
+                self.put(match (uses_length, kind) {
+                    (true, "isEmpty") => ") = 0",
+                    (true, _) => ") > 0",
+                    (false, "isEmpty") => ") = ''",
+                    (false, _) => ") <> ''",
+                });
             }
             operator @ ("and" | "or") => {
                 let separator = format!(" {} ", operator.to_uppercase());
@@ -500,7 +569,7 @@ impl Dumper {
                 self.expression(&condition["left"])?;
                 self.put(match self.dialect {
                     Dialect::Postgres => " ILIKE ",
-                    Dialect::Mysql | Dialect::Sqlite => " LIKE ",
+                    _ => " LIKE ",
                 });
                 self.expression(&condition["right"])?;
             }

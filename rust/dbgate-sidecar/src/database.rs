@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::db::{self, ConnectFailure, DbError, Driver, JsonResult};
 use crate::ipc;
-use crate::sqltree::{is_truthy, select_to_sql};
+use crate::sqltree::{is_truthy, select_to_sql, Dialect};
 use crate::structure::split_composite_name;
 
 const ALIVE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -300,8 +300,12 @@ fn field_values_select(message: &Value, driver: &dyn Driver) -> Value {
         "from": { "name": name },
         "columns": [expression],
         "orderBy": [{ "exprType": "column", "columnName": column_name, "direction": "ASC" }],
-        "range": { "offset": 0, "limit": 100 },
     });
+    if driver.dialect() == Dialect::Mssql {
+        select["topRecords"] = json!(100);
+    } else {
+        select["range"] = json!({ "offset": 0, "limit": 100 });
+    }
     let conditions: Vec<Value> = message["search"]
         .as_str()
         .unwrap_or_default()

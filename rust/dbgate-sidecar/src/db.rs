@@ -6,9 +6,10 @@ use std::io;
 use serde_json::{json, Map, Value};
 
 use crate::ipc;
+use crate::mssql::bulk::BulkTable;
 use crate::sqltree::Dialect;
 use crate::tls::TlsOptions;
-use crate::{mysql, pg, sqlite};
+use crate::{mssql, mysql, pg, sqlite};
 
 /// Error or notice sent by the server.
 #[derive(Debug, Clone, Default)]
@@ -73,6 +74,21 @@ impl From<DbError> for ConnectFailure {
     }
 }
 
+impl From<io::Error> for ConnectFailure {
+    fn from(err: io::Error) -> Self {
+        ConnectFailure::Error(err.into())
+    }
+}
+
+/// Error or information from the server with a position in the script
+pub struct ScriptMessage<'a> {
+    pub text: &'a str,
+    pub procedure: &'a str,
+    /// Counted from zero
+    pub line: u64,
+    pub is_error: bool,
+}
+
 /// Received row, valid only when it is being processed.
 pub trait Row {
     /// Appends the row as a JSON object.
@@ -86,6 +102,8 @@ pub trait ResultHandler {
     fn row(&mut self, row: &dyn Row);
     fn rows_affected(&mut self, _count: u64) {}
     fn notice(&mut self, _notice: DbMessage) {}
+    /// When it is an error, the query fails also with the same error.
+    fn message(&mut self, _message: &ScriptMessage) {}
     fn database_changed(&mut self, _name: &str) {}
     /// Called when the server has not sent anything for a while.
     fn idle(&mut self) {}
@@ -159,6 +177,19 @@ pub trait Driver: Send {
 
     /// Port of createColumnViewExpression
     fn view_expression(&self, data_type: &str, column: &Value) -> Option<Value>;
+
+    /// Returns None when rows are inserted by INSERT commands. `table` is a quoted name.
+    fn create_bulk_table(
+        &mut self,
+        _table: &str,
+        _columns: &[&str],
+    ) -> Result<Option<BulkTable>, DbError> {
+        Ok(None)
+    }
+    /// Loads rows into the table created by `create_bulk_table`, all of them or nothing.
+    fn bulk_load(&mut self, _sql: &str, _payload: &[u8]) -> Result<(), DbError> {
+        Err(DbError::from_text("DBGM-00000 Bulk load is not supported"))
+    }
 }
 
 impl dyn Driver {
@@ -230,6 +261,7 @@ pub fn tls_options(
         // the same default as in Node
         reject_unauthorized: ssl["rejectUnauthorized"] != json!(false),
         verify_identity,
+        disable_tls13: false,
     }))
 }
 
@@ -250,6 +282,7 @@ pub fn open(connection: &Value) -> Result<Box<dyn Driver>, ConnectFailure> {
             mysql::driver::MARIADB_ENGINE,
         )?),
         sqlite::driver::ENGINE => Box::new(sqlite::driver::SqliteDriver::open(connection)?),
+        mssql::driver::ENGINE => Box::new(mssql::driver::MssqlDriver::open(connection)?),
         other => {
             return Err(ConnectFailure::Unsupported(format!("engine {other}")));
         }

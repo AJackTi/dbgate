@@ -9,7 +9,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore,
-    SignatureScheme,
+    SignatureScheme, SupportedProtocolVersion,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -19,6 +19,7 @@ pub struct TlsOptions {
     pub reject_unauthorized: bool,
     /// mysql2 checks only the issuer of the certificate, not the host name
     pub verify_identity: bool,
+    pub disable_tls13: bool,
 }
 
 /// Verifies less than rustls does by default, because the connection was configured in this way.
@@ -95,8 +96,13 @@ pub fn create_tls_connection(host: &str, options: &TlsOptions) -> Result<ClientC
     // deprecated only for missing post-quantum algorithms, aws-lc-rs is harder to cross-compile
     #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
+    const TLS12_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    let versions = match options.disable_tls13 {
+        true => TLS12_ONLY,
+        false => rustls::DEFAULT_VERSIONS,
+    };
     let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .map_err(|e| e.to_string())?;
 
     let mut chain_verifier = None;

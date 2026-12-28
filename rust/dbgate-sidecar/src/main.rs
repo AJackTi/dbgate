@@ -6,6 +6,7 @@ mod database;
 mod db;
 mod ipc;
 mod jsl;
+mod mssql;
 mod mysql;
 mod net;
 mod pg;
@@ -45,6 +46,7 @@ fn main() {
         "dumpSqlSelect" => {
             return dump_sql_selects(match std::env::args().nth(2).as_deref() {
                 Some("mysql") => sqltree::Dialect::Mysql,
+                Some("mssql") => sqltree::Dialect::Mssql,
                 Some("sqlite") => sqltree::Dialect::Sqlite,
                 _ => sqltree::Dialect::Postgres,
             })

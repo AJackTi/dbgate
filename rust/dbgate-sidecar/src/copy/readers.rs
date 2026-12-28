@@ -10,7 +10,7 @@ use super::csv::{CsvError, CsvParser, Record};
 use super::json::{normalize, property_order, string_token};
 use super::CopyError;
 use crate::db::{Driver, ResultHandler, Row};
-use crate::rows::{json_keys, write_json_string};
+use crate::rows::{json_keys, write_json, write_json_string};
 
 /// Rows are passed to the writer in batches of this size
 const BATCH_SIZE: usize = 128 * 1024;
@@ -151,17 +151,27 @@ struct QueryHandler<'a> {
     structure: Value,
     /// Header not sent yet
     header: Option<Map<String, Value>>,
+    has_recordset: bool,
     row: Vec<u8>,
     result: OutputResult,
 }
 
 impl QueryHandler<'_> {
-    fn write(&mut self, row: &dyn Row) -> OutputResult {
-        if let Some(header) = self.header.take() {
-            self.output.header(header)?;
+    fn write_header(&mut self) -> OutputResult {
+        match self.header.take() {
+            Some(header) => self.output.header(header),
+            None => Ok(()),
         }
+    }
+
+    fn write(&mut self, row: &dyn Row) -> OutputResult {
+        self.write_header()?;
         self.row.clear();
         row.write_json(&mut self.row);
+        self.finish_row()
+    }
+
+    fn finish_row(&mut self) -> OutputResult {
         normalize(&mut self.output.batch.data, &self.row)
             .map_err(|_| CopyError::text("DBGM-00000 Unexpected format of a row"))?;
         self.output.finish_row()
@@ -176,7 +186,16 @@ impl ResultHandler for QueryHandler<'_> {
             Value::Object(structure) => header.extend(structure.clone()),
             _ => drop(header.insert("columns".into(), columns.clone())),
         }
-        self.header = Some(header);
+        if !std::mem::replace(&mut self.has_recordset, true) {
+            self.header = Some(header);
+            return;
+        }
+        // only SQL Server driver reads more results, their headers are rows like in JS
+        if self.result.is_ok() {
+            self.row.clear();
+            write_json(&mut self.row, &Value::Object(header));
+            self.result = self.write_header().and_then(|()| self.finish_row());
+        }
     }
 
     fn row(&mut self, row: &dyn Row) {
@@ -199,6 +218,7 @@ fn read_query(
         engine,
         structure,
         header: None,
+        has_recordset: false,
         row: vec![],
         result: Ok(()),
     };

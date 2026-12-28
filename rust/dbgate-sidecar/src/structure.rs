@@ -108,6 +108,25 @@ pub fn find_modifications(
     );
 }
 
+/// Row counts are changed without a change of the content hash. Returns None if they are the same.
+pub fn merge_row_counts(structure: &Value, counts: &HashMap<String, &Value>) -> Option<Value> {
+    let new_count = |table: &Value| {
+        let count = *counts.get(&object_id(table)?)?;
+        (table["tableRowCount"] != *count).then(|| count.clone())
+    };
+    let has_changed = |x: &Value| new_count(x).is_some();
+    if !objects(structure, "tables").iter().any(has_changed) {
+        return None;
+    }
+    let mut res = structure.clone();
+    for table in res["tables"].as_array_mut()? {
+        if let Some(count) = new_count(table) {
+            table["tableRowCount"] = count;
+        }
+    }
+    Some(res)
+}
+
 /// Port of mergeAnalyseResult
 pub fn merge_result(
     structure: &Value,
@@ -157,7 +176,7 @@ pub fn objects<'a>(structure: &'a Value, field: &str) -> &'a [Value] {
 }
 
 /// ID is a number in some databases.
-fn object_id(item: &Value) -> Option<String> {
+pub fn object_id(item: &Value) -> Option<String> {
     match &item["objectId"] {
         Value::String(x) => Some(x.clone()),
         Value::Number(x) => Some(x.to_string()),

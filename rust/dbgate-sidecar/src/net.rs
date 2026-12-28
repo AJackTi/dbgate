@@ -11,6 +11,52 @@ use rustls::{ClientConnection, StreamOwned};
 use crate::db::DbError;
 use crate::tls::{create_tls_connection, TlsOptions};
 
+#[derive(Debug)]
+pub enum TlsError {
+    Tls(String),
+    /// Messages could not be sent or received
+    Exchange(DbError),
+}
+
+/// Handshake with messages transferred by the caller, at most TLS 1.2 is used.
+pub struct TlsHandshake {
+    connection: ClientConnection,
+}
+
+impl TlsHandshake {
+    pub fn new(host: &str, options: &TlsOptions) -> Result<TlsHandshake, TlsError> {
+        let options = TlsOptions {
+            disable_tls13: true,
+            ..options.clone()
+        };
+        let connection = create_tls_connection(host, &options).map_err(TlsError::Tls)?;
+        Ok(TlsHandshake { connection })
+    }
+
+    /// Returns None when the handshake is finished.
+    pub fn next_message(&mut self) -> Result<Option<Vec<u8>>, TlsError> {
+        if !self.connection.is_handshaking() {
+            return Ok(None);
+        }
+        let mut message = vec![];
+        while self.connection.wants_write() {
+            let res = self.connection.write_tls(&mut message);
+            res.map_err(|x| TlsError::Tls(x.to_string()))?;
+        }
+        Ok(Some(message))
+    }
+
+    pub fn receive(&mut self, mut message: &[u8]) -> Result<(), TlsError> {
+        while !message.is_empty() {
+            let res = self.connection.read_tls(&mut message);
+            res.map_err(|x| TlsError::Tls(x.to_string()))?;
+            let res = self.connection.process_new_packets();
+            res.map_err(|x| TlsError::Tls(x.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
 pub enum Stream {
     Tcp(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
@@ -80,6 +126,14 @@ impl Stream {
             stream.conn.complete_io(&mut stream.sock)?;
         }
         *self = Stream::Tls(Box::new(stream));
+        Ok(())
+    }
+
+    pub fn finish_tls(&mut self, handshake: TlsHandshake) -> io::Result<()> {
+        if let Stream::Tcp(tcp) = self {
+            let stream = StreamOwned::new(handshake.connection, tcp.try_clone()?);
+            *self = Stream::Tls(Box::new(stream));
+        }
         Ok(())
     }
 

@@ -11,7 +11,7 @@ use crate::db::{DbError, Feedback};
 use crate::ipc;
 use crate::sqltree::{is_truthy, js_to_string, Dialect::Mysql};
 use crate::structure::{
-    add_engine_field, find_modifications, merge_result, object, objects, requested_ids,
+    add_engine_field, find_modifications, merge_result, merge_row_counts, object, requested_ids,
     Modification,
 };
 
@@ -72,7 +72,10 @@ impl<'a> Analyser<'a> {
     /// Returns None if nothing was changed.
     pub fn analyse_incremental(mut self, structure: &Value) -> Result<Option<Value>, DbError> {
         let snapshot = self.load_snapshot()?;
-        let with_row_counts = merge_row_counts(structure, &snapshot[0].1);
+        let row_counts = snapshot[0].1.iter();
+        let row_counts = row_counts.filter(|x| !x.row_count.is_null());
+        let row_counts = row_counts.map(|x| (x.object_id.clone(), &x.row_count));
+        let with_row_counts = merge_row_counts(structure, &row_counts.collect());
         let modifications = snapshot_modifications(structure, &snapshot);
         if modifications.is_empty() {
             return Ok(with_row_counts.map(|mut res| {
@@ -389,32 +392,6 @@ fn snapshot_modifications(structure: &Value, snapshot: &[Snapshot]) -> Vec<Modif
         find_modifications(&mut res, structure, field, items);
     }
     res
-}
-
-/// Row counts are changed without a change of the content hash. Returns None if they are the same.
-fn merge_row_counts(structure: &Value, tables: &[SnapshotItem]) -> Option<Value> {
-    let counts: HashMap<&str, &Value> = tables
-        .iter()
-        .filter(|x| !x.row_count.is_null())
-        .map(|x| (x.object_id.as_str(), &x.row_count))
-        .collect();
-    let new_count = |table: &Value| {
-        let count = *counts.get(table["objectId"].as_str()?)?;
-        (table["tableRowCount"] != *count).then(|| count.clone())
-    };
-    if !objects(structure, "tables")
-        .iter()
-        .any(|x| new_count(x).is_some())
-    {
-        return None;
-    }
-    let mut res = structure.clone();
-    for table in res["tables"].as_array_mut()? {
-        if let Some(count) = new_count(table) {
-            table["tableRowCount"] = count;
-        }
-    }
-    Some(res)
 }
 
 type RowGroups<'a> = HashMap<&'a str, Vec<&'a Value>>;

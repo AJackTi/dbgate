@@ -63,6 +63,42 @@ const mysqlServers = ['mysql', 'mariadb']
   })
   .filter(x => x.connection.server);
 
+/** SQL Server configured by environment variables MSSQL_HOST, MSSQL_PORT, MSSQL_USER, MSSQL_PASSWORD */
+const mssql = process.env.MSSQL_HOST && {
+  connection: {
+    engine: 'mssql@dbgate-plugin-mssql',
+    server: process.env.MSSQL_HOST,
+    port: process.env.MSSQL_PORT || '1433',
+    user: process.env.MSSQL_USER || 'sa',
+    password: process.env.MSSQL_PASSWORD,
+    trustServerCertificate: true,
+  },
+  /** Client with the function `run`, which executes batches separated by GO and returns rows of the last one */
+  async connectClient(database = 'master') {
+    const { Connection, Request } = packageRequire('tedious');
+    const { server, user: userName, password } = mssql.connection;
+    const client = new Connection({
+      server,
+      authentication: { type: 'default', options: { userName, password } },
+      options: { port: Number(mssql.connection.port), database, trustServerCertificate: true, requestTimeout: 60000 },
+    });
+    await new Promise((resolve, reject) => client.connect(err => (err ? reject(err) : resolve())));
+    const runBatch = sql =>
+      new Promise((resolve, reject) => {
+        const rows = [];
+        const request = new Request(sql, err => (err ? reject(err) : resolve(rows)));
+        request.on('row', row => rows.push(Object.fromEntries(row.map(x => [x.metadata.colName, x.value]))));
+        client.execSqlBatch(request);
+      });
+    const run = async sql => {
+      let rows = [];
+      for (const batch of sql.split(/^GO$/m)) rows = await runBatch(batch);
+      return rows;
+    };
+    return { run, close: () => client.close() };
+  },
+};
+
 /** Uses the same library as the JS driver */
 const sqlite = {
   connection: { engine: 'sqlite@dbgate-plugin-sqlite' },
@@ -213,6 +249,7 @@ module.exports = {
   compare,
   normalizeSessionMessages,
   mysqlServers,
+  mssql,
   sqlite,
   connection,
   childEnv,

@@ -29,8 +29,11 @@ static KEEP_JS_VALUES: AtomicBool = AtomicBool::new(false);
 /// Prefix of an object which is not plain, eg. PostgresInterval
 pub const OBJECT_MARK: u8 = b'P';
 
-/// Values which don't exist in JSON, but they are needed when copying rows to other formats: infinite numbers, NaN
-/// and objects with `OBJECT_MARK`.
+/// Prefix of a string, which was an instance of Date in JS
+pub const DATE_MARK: u8 = b'D';
+
+/// Values which don't exist in JSON, but they are needed when copying rows to other formats: infinite numbers, NaN,
+/// objects with `OBJECT_MARK` and dates with `DATE_MARK`.
 pub fn keep_js_values(value: bool) {
     KEEP_JS_VALUES.store(value, Ordering::Relaxed);
 }
@@ -38,6 +41,12 @@ pub fn keep_js_values(value: bool) {
 pub fn write_object_mark(out: &mut Vec<u8>) {
     if KEEP_JS_VALUES.load(Ordering::Relaxed) {
         out.push(OBJECT_MARK);
+    }
+}
+
+pub fn write_date_mark(out: &mut Vec<u8>) {
+    if KEEP_JS_VALUES.load(Ordering::Relaxed) {
+        out.push(DATE_MARK);
     }
 }
 

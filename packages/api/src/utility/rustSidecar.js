@@ -33,11 +33,13 @@ const NATIVE_DATABASE_MESSAGES = [
 ];
 
 const POSTGRES_ENGINE = 'postgres@dbgate-plugin-postgres';
+const MSSQL_ENGINE = 'mssql@dbgate-plugin-mssql';
 const SUPPORTED_ENGINES = [
   POSTGRES_ENGINE,
   'mysql@dbgate-plugin-mysql',
   'mariadb@dbgate-plugin-mysql',
   'sqlite@dbgate-plugin-sqlite',
+  MSSQL_ENGINE,
 ];
 
 // Messages describing state of the connection. When JS process is only a helper, these are sent from Rust.
@@ -53,6 +55,13 @@ function isSupportedConnection(processName, connection) {
     !connection._id?.startsWith('cloud://') &&
     // pg reads SSL configuration from this variable
     !(connection.engine == POSTGRES_ENGINE && process.env.PGSSLMODE) &&
+    // only logins with a password, port of a named instance has to be discovered
+    !(
+      connection.engine == MSSQL_ENGINE &&
+      (connection.windowsDomain ||
+        connection.server?.includes('\\') ||
+        ['msentra', 'azureManagedIdentity', 'sspi', 'sql'].includes(connection.authType))
+    ) &&
     // charts are computed from query results in the session process
     !(processName == 'sessionProcess' && isProApp())
   );
@@ -78,6 +87,7 @@ async function resolveConnection(connection, driver, getSshTunnel) {
     'useSeparateSchemas',
     'defaultIsolationLevel',
     'enableCleartextPlugin',
+    'trustServerCertificate',
   ]);
 
   if (connection.useSshTunnel) {

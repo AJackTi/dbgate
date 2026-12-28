@@ -8,7 +8,9 @@ use std::time::Duration;
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 
-use crate::db::{self, ConnectFailure, DbError, DbMessage, Driver, ResultHandler, Row};
+use crate::db::{
+    self, ConnectFailure, DbError, DbMessage, Driver, ResultHandler, Row, ScriptMessage,
+};
 use crate::ipc;
 use crate::jsl::JslWriter;
 use crate::watchdog::Watchdog;
@@ -167,10 +169,12 @@ impl Session<'_> {
                 current: None,
                 line: vec![],
                 error: None,
+                start_line: item["startLine"].as_u64(),
+                has_reported_error: false,
             };
             let res = connection.stream(sql, statements, &mut handler);
             handler.close_recordset();
-            if let Err(err) = &res {
+            if let Some(err) = res.as_ref().err().filter(|_| !handler.has_reported_error) {
                 let line = connection
                     .error_line(sql, err)
                     .and_then(|line| Some(item["startLine"].as_u64()? + line));
@@ -265,6 +269,9 @@ struct StreamHandler<'a> {
     line: Vec<u8>,
     /// Failure of writing to disk
     error: Option<String>,
+    start_line: Option<u64>,
+    /// The query has failed with an error, which was already sent as a message
+    has_reported_error: bool,
 }
 
 impl StreamHandler<'_> {
@@ -349,6 +356,17 @@ impl ResultHandler for StreamHandler<'_> {
         send_info(info);
     }
 
+    fn message(&mut self, message: &ScriptMessage) {
+        self.has_reported_error |= message.is_error;
+        send_info(json!({
+            "message": message.text,
+            "line": self.start_line.map(|x| x + message.line),
+            "procedure": message.procedure,
+            "time": now(),
+            "severity": if message.is_error { "error" } else { "info" },
+        }));
+    }
+
     fn database_changed(&mut self, name: &str) {
         ipc::send(json!({ "msgtype": "changedCurrentDatabase", "database": name }));
     }
@@ -367,6 +385,14 @@ fn write_row(jsl: &mut JslWriter, line: &mut Vec<u8>, row: &dyn Row) -> std::io:
     jsl.write_row(line)
 }
 
+struct HeaderRow<'a>(&'a Value);
+
+impl Row for HeaderRow<'_> {
+    fn write_json(&self, out: &mut Vec<u8>) {
+        crate::rows::write_json(out, self.0);
+    }
+}
+
 struct ReaderHandler<'a> {
     jslid: &'a str,
     engine: &'static str,
@@ -379,6 +405,10 @@ struct ReaderHandler<'a> {
 impl ResultHandler for ReaderHandler<'_> {
     fn recordset(&mut self, columns: &Value, _include_engine: bool) {
         let header = json!({ "__isStreamHeader": true, "engine": self.engine, "columns": columns });
+        if self.writer.is_some() {
+            // headers of other results are stored as rows, like in JS
+            return self.row(&HeaderRow(&header));
+        }
         match JslWriter::create(self.jsl_directory, self.jslid.to_string(), &header) {
             Ok(writer) => {
                 ipc::send(json!({ "msgtype": "initializeFile", "jslid": self.jslid }));

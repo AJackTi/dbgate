@@ -2,9 +2,9 @@
 //! Started by packages/api/src/utility/rustCopy.js.
 
 mod csv;
-mod json;
+pub mod json;
 mod readers;
-mod sql;
+pub mod sql;
 mod writers;
 
 use std::fs::File;
@@ -15,10 +15,15 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::db::{self, ConnectFailure, DbError, Driver};
+use crate::mssql::{self, bulk::JsConversions};
+use crate::sqltree::Dialect;
 use crate::{ipc, rows};
 use json::Fields;
 use readers::{Message, Reader};
-use writers::{ColumnMap, CsvWriter, JsonLinesWriter, JsonWriter, SqlWriter, TableWriter, Writer};
+use writers::{
+    BulkTableWriter, ColumnMap, CsvWriter, JsonLinesWriter, JsonWriter, SqlWriter, TableWriter,
+    Writer,
+};
 
 pub use json::STACK_SIZE;
 
@@ -78,10 +83,40 @@ pub struct Parent {
 }
 
 impl Parent {
-    fn prepare(&mut self, header: &Value) -> Result<Value, CopyError> {
-        ipc::send(json!({ "msgtype": "copyPrepare", "header": header }));
+    fn request(&mut self, message: Value) -> Result<Value, CopyError> {
+        ipc::send(message);
         // main thread exits the process when the parent dies
-        let reply = self.messages.recv().map_err(|_| CopyError::Stopped)?;
+        self.messages.recv().map_err(|_| CopyError::Stopped)
+    }
+
+    /// Results of functions which depend on the JS engine, keys of `values` are JSON tokens.
+    fn convert_dates(&mut self, mut values: JsConversions) -> Result<JsConversions, CopyError> {
+        let times: Vec<_> = values.times.iter_mut().collect();
+        let texts: Vec<_> = values.texts.iter_mut().collect();
+        let input = |token: &[u8]| -> Value {
+            // tokens which are not in JSON cannot be parsed as a date
+            serde_json::from_slice(token).unwrap_or_else(|_| json!("NaN"))
+        };
+        let reply = self.request(json!({
+            "msgtype": "copyConvertDates",
+            "times": times.iter().map(|x| input(x.0)).collect::<Value>(),
+            // without the mark
+            "texts": texts.iter().map(|x| input(&x.0[1..])).collect::<Value>(),
+        }))?;
+        for (index, (_, value)) in times.into_iter().enumerate() {
+            *value = reply["times"][index].as_f64().map(|x| x as i64);
+        }
+        for (index, (_, value)) in texts.into_iter().enumerate() {
+            *value = reply["texts"][index]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+        }
+        Ok(values)
+    }
+
+    fn prepare(&mut self, header: &Value) -> Result<Value, CopyError> {
+        let reply = self.request(json!({ "msgtype": "copyPrepare", "header": header }))?;
         match reply["unsupported"].as_str() {
             Some(reason) => Err(CopyError::Unsupported(reason.to_string())),
             None => Ok(reply),
@@ -148,10 +183,13 @@ fn open_writer<'a>(
             fields: Fields::default(),
             line: vec![],
         }),
-        "table" => Box::new(TableWriter::new(
-            open_connection(&options["connection"])?,
-            parent,
-        )),
+        "table" => {
+            let driver = open_connection(&options["connection"])?;
+            match driver.dialect() {
+                Dialect::Mssql => Box::new(BulkTableWriter::new(driver, parent)),
+                _ => Box::new(TableWriter::new(driver, parent)),
+            }
+        }
         other => return Err(CopyError::Unsupported(format!("writer {other}"))),
     })
 }
@@ -259,7 +297,8 @@ fn copy(options: &Value, parent: &mut Parent) -> Result<(), CopyError> {
     let reader = open_reader(reader_options)?;
     let mut writer = open_writer(writer_options, parent)?;
     // rows of other sources can be also headers, eg. when files were concatenated
-    let can_contain_headers = reader_options["type"] == "jsonl";
+    let can_contain_headers = reader_options["type"] == "jsonl"
+        || reader_options["connection"]["engine"] == mssql::driver::ENGINE;
 
     let waits_for_reader = needs_finished_reader(reader_options, writer_options)?;
     let (sender, messages) = sync_channel(QUEUE_LENGTH);

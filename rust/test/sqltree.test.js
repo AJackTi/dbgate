@@ -9,6 +9,7 @@ const engines = {
   postgres: 'postgres@dbgate-plugin-postgres',
   mysql: 'mysql@dbgate-plugin-mysql',
   sqlite: 'sqlite@dbgate-plugin-sqlite',
+  mssql: 'mssql@dbgate-plugin-mssql',
 };
 
 for (const [dialect, engine] of Object.entries(engines)) {
@@ -29,6 +30,8 @@ function compareSql(dialect, engine) {
       true,
       false,
       "a'b\\",
+      "ÿ'",
+      "Ā'😀",
       1,
       1.5,
       1e21,
@@ -81,6 +84,9 @@ function compareSql(dialect, engine) {
       conditionType,
       expr: id,
     })),
+    ...['NText', 'image'].flatMap(dataType =>
+      ['isEmpty', 'isNotEmpty'].map(conditionType => ({ conditionType, expr: { ...id, dataType } }))
+    ),
     { conditionType: 'like', left: id, right: value('%x%') },
     { conditionType: 'notLike', left: id, right: value('%x%') },
     { conditionType: 'notIn', expr: id, values: ['a', 1] },

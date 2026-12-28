@@ -5,11 +5,14 @@ use std::io::{BufWriter, Write};
 
 use serde_json::{json, Map, Value};
 
-use super::json::{get_property, string_token, unescape, Fields, UNDEFINED};
+use super::json::{
+    get_property, parse_iso_date, string_token, template_text, unescape, Fields, UNDEFINED,
+};
 use super::sql::{write_value, OutputDialect};
 use super::{is_stream_header, CopyError, Parent};
 use crate::db::{DbError, Driver};
-use crate::rows::{json_keys, OBJECT_MARK};
+use crate::mssql::bulk::{BulkTable, JsConversions};
+use crate::rows::{json_keys, DATE_MARK, OBJECT_MARK};
 use crate::sqltree::{is_truthy, Dialect};
 
 type WriteResult = Result<(), CopyError>;
@@ -119,26 +122,6 @@ impl JsonWriter {
     }
 }
 
-/// `${value}`
-fn template_text(token: Option<&[u8]>) -> String {
-    let token = token.unwrap_or(UNDEFINED);
-    match token[0] {
-        b'"' => unescape(token).into_owned(),
-        b'{' | OBJECT_MARK => "[object Object]".to_string(),
-        b'[' => {
-            // items are joined, nulls are empty
-            let items: Vec<Box<serde_json::value::RawValue>> =
-                serde_json::from_slice(token).unwrap_or_default();
-            let items = items.iter().map(|x| match x.get() {
-                "null" => String::new(),
-                item => template_text(Some(item.as_bytes())),
-            });
-            items.collect::<Vec<_>>().join(",")
-        }
-        _ => String::from_utf8_lossy(token).into_owned(),
-    }
-}
-
 impl Writer for JsonWriter {
     fn header(&mut self, _header: &Map<String, Value>) -> WriteResult {
         Ok(())
@@ -171,7 +154,7 @@ impl Writer for JsonWriter {
             self.file.write_all(match value[0] {
                 b'N' | b'I' => b"null",
                 b'-' if value.ends_with(b"y") => b"null",
-                OBJECT_MARK => &value[1..],
+                OBJECT_MARK | DATE_MARK => &value[1..],
                 _ => value,
             })?;
         }
@@ -234,6 +217,7 @@ impl Writer for SqlWriter<'_> {
                     "postgres" => Some(Dialect::Postgres),
                     "mysql" => Some(Dialect::Mysql),
                     "sqlite" => Some(Dialect::Sqlite),
+                    "mssql" => Some(Dialect::Mssql),
                     _ => None,
                 },
                 table: reply["table"].as_str().unwrap_or_default().to_string(),
@@ -384,6 +368,11 @@ impl CsvWriter {
     fn write_value(&mut self, token: &[u8]) {
         if let Some(object) = token.strip_prefix(&[OBJECT_MARK]) {
             return self.write_text(object);
+        }
+        if let Some(date) = token.strip_prefix(&[DATE_MARK]) {
+            // dates are written as numbers
+            let time = parse_iso_date(&unescape(date)).unwrap_or(0);
+            return self.write_text(time.to_string().as_bytes());
         }
         if token[0] != b'{' {
             return self.write_token(token);
@@ -599,6 +588,176 @@ impl Writer for TableWriter<'_> {
 
     fn finish(&mut self) -> WriteResult {
         self.send()
+    }
+
+    fn written_rows(&self) -> u64 {
+        self.written_rows
+    }
+
+    fn requires_columns(&self) -> bool {
+        true
+    }
+}
+
+/// Limits of a bigger bulk load. When it fails, it is split to the same parts as in the JS implementation.
+const MAX_ROWS_PER_BULK: usize = 100 * ROWS_PER_INSERT;
+const MAX_BULK_SIZE: usize = 8 * 1024 * 1024;
+const MAX_CACHED_CONVERSIONS: usize = 100_000;
+
+struct ConvertedRows {
+    data: Vec<u8>,
+    /// Positions of the ends of rows
+    ends: Vec<usize>,
+    /// Set when the next row cannot be converted
+    error: Option<String>,
+}
+
+/// Table of a database with bulk loads, port of createTediousBulkInsertStream
+pub struct BulkTableWriter<'a> {
+    driver: Box<dyn Driver>,
+    parent: &'a mut Parent,
+    table: Option<BulkTable>,
+    /// Rows as JSON, which were not inserted yet
+    rows: Vec<u8>,
+    row_ends: Vec<usize>,
+    has_sent: bool,
+    written_rows: u64,
+    conversions: JsConversions,
+}
+
+impl<'a> BulkTableWriter<'a> {
+    pub fn new(driver: Box<dyn Driver>, parent: &'a mut Parent) -> BulkTableWriter<'a> {
+        BulkTableWriter {
+            driver,
+            parent,
+            table: None,
+            rows: vec![],
+            row_ends: vec![],
+            has_sent: false,
+            written_rows: 0,
+            conversions: JsConversions::default(),
+        }
+    }
+
+    /// Converts rows to the format of the server.
+    fn convert_rows(&mut self, table: &BulkTable) -> Result<ConvertedRows, CopyError> {
+        let mut fields = Fields::default();
+        loop {
+            let mut data = Vec::with_capacity(self.rows.len());
+            let mut ends = Vec::with_capacity(self.row_ends.len());
+            let mut missing = JsConversions::default();
+            let mut error = None;
+            let mut start = 0;
+            for end in &self.row_ends {
+                let row = &self.rows[start..*end];
+                let res =
+                    table.write_row(&mut data, row, &mut fields, &self.conversions, &mut missing);
+                if let Err(err) = res {
+                    error = Some(err);
+                    break;
+                }
+                ends.push(data.len());
+                start = *end;
+            }
+            if missing.is_empty() {
+                return Ok(ConvertedRows { data, ends, error });
+            }
+            let missing = self.parent.convert_dates(missing)?;
+            self.conversions.times.extend(missing.times);
+            self.conversions.texts.extend(missing.texts);
+        }
+    }
+
+    fn load(&mut self, table: &BulkTable, rows: &[u8], count: usize) -> Result<(), DbError> {
+        if let Some(error) = &table.metadata_error {
+            self.driver.execute(&table.insert_sql)?;
+            return Err(DbError::from_text(error));
+        }
+        let payload = [&table.metadata, rows, &table.done].concat();
+        self.driver.bulk_load(&table.insert_sql, &payload)?;
+        self.written_rows += count as u64;
+        self.has_sent = true;
+        Ok(())
+    }
+
+    fn send(&mut self, table: &BulkTable) -> WriteResult {
+        let ConvertedRows {
+            data,
+            mut ends,
+            error,
+        } = self.convert_rows(table)?;
+        if error.is_some() {
+            // the whole part with the invalid row is refused
+            ends.truncate(ends.len() / ROWS_PER_INSERT * ROWS_PER_INSERT);
+        }
+        let size = ends.last().copied().unwrap_or(0);
+        if error.is_none() || !ends.is_empty() {
+            match self.load(table, &data[..size], ends.len()) {
+                // leaves the same rows in the table before the error as the JS implementation
+                Err(DbError::Db(_)) if ends.len() > ROWS_PER_INSERT => {
+                    let mut start = 0;
+                    for ends in ends.chunks(ROWS_PER_INSERT) {
+                        let end = ends[ends.len() - 1];
+                        self.load(table, &data[start..end], ends.len())?;
+                        start = end;
+                    }
+                }
+                res => res?,
+            }
+        }
+        if let Some(error) = error {
+            if !self.has_sent {
+                // the table is checked before values
+                self.driver.execute(&table.insert_sql)?;
+            }
+            return Err(CopyError::text(&error));
+        }
+        self.rows.clear();
+        self.row_ends.clear();
+        if self.conversions.len() > MAX_CACHED_CONVERSIONS {
+            self.conversions = JsConversions::default();
+        }
+        Ok(())
+    }
+
+    fn send_rows(&mut self) -> WriteResult {
+        let Some(table) = self.table.take() else {
+            return Ok(());
+        };
+        let res = self.send(&table);
+        self.table = Some(table);
+        res
+    }
+}
+
+impl Writer for BulkTableWriter<'_> {
+    fn header(&mut self, header: &Map<String, Value>) -> WriteResult {
+        let reply = self.parent.prepare(&json!(header))?;
+        let columns = reply["columns"].as_array().map_or(&[][..], Vec::as_slice);
+        let names: Vec<&str> = columns.iter().filter_map(|x| x["name"].as_str()).collect();
+        let table = reply["table"].as_str().unwrap_or_default();
+        self.table = self.driver.create_bulk_table(table, &names)?;
+        Ok(())
+    }
+
+    fn row(&mut self, row: &[u8]) -> WriteResult {
+        self.rows.extend_from_slice(row);
+        self.row_ends.push(self.rows.len());
+        let count = self.row_ends.len();
+        if count.is_multiple_of(ROWS_PER_INSERT)
+            && (count >= MAX_ROWS_PER_BULK || self.rows.len() >= MAX_BULK_SIZE)
+        {
+            self.send_rows()?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> WriteResult {
+        // the table is checked also without rows
+        if !self.row_ends.is_empty() || !self.has_sent {
+            self.send_rows()?;
+        }
+        Ok(())
     }
 
     fn written_rows(&self) -> u64 {

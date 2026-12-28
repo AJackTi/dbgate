@@ -18,6 +18,7 @@ const DIALECTS = {
   'mysql@dbgate-plugin-mysql': 'mysql',
   'mariadb@dbgate-plugin-mysql': 'mysql',
   'sqlite@dbgate-plugin-sqlite': 'sqlite',
+  'mssql@dbgate-plugin-mssql': 'mssql',
 };
 
 const isUtf8 = ({ encoding }) => ['utf-8', 'utf8'].includes(encoding?.toLowerCase());
@@ -179,6 +180,11 @@ async function prepareTable(options, header) {
   };
 }
 
+/** Conversions of values for SQL Server, which depend on the JS engine and its time zone */
+function convertDates({ times, texts }) {
+  return { times: times.map(x => Date.parse(x)), texts: texts.map(x => new Date(x).toString()) };
+}
+
 function createCopyError({ error, invalidJson }) {
   if (invalidJson) {
     try {
@@ -222,6 +228,9 @@ function runCopyProcess(message, { prepare, onProgress }) {
           break;
         case 'copyPrepare':
           Promise.resolve(message.header).then(prepare).then(send).catch(fail);
+          break;
+        case 'copyConvertDates':
+          send(convertDates(message));
           break;
         case 'copyProgress':
           onProgress(message);

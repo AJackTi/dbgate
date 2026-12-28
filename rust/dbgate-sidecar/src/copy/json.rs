@@ -5,7 +5,9 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::rows::{write_js_number, write_json_string, OBJECT_MARK};
+use serde_json::value::RawValue;
+
+use crate::rows::{write_js_number, write_json_string, DATE_MARK, OBJECT_MARK};
 
 /// Deeper values would overflow the stack, threads have `STACK_SIZE`.
 const MAX_DEPTH: usize = 20_000;
@@ -19,7 +21,7 @@ pub struct InvalidJson;
 
 /// Appends `input` in the format of `JSON.stringify(JSON.parse(input))`.
 ///
-/// Infinite numbers, NaN and marked objects are valid only as values of a row, they are written by database drivers
+/// Infinite numbers, NaN, marked objects and dates are valid only as values of a row, they are written by database drivers
 /// (see `rows::keep_js_values`).
 pub fn normalize(out: &mut Vec<u8>, input: &[u8]) -> Result<(), InvalidJson> {
     let mut normalizer = Normalizer {
@@ -80,6 +82,10 @@ impl Normalizer<'_> {
             OBJECT_MARK if depth == 1 => {
                 self.literal(&[OBJECT_MARK], &[OBJECT_MARK])?;
                 self.object(depth)
+            }
+            DATE_MARK if depth == 1 && self.input.get(self.position + 1) == Some(&b'"') => {
+                self.literal(&[DATE_MARK], &[DATE_MARK])?;
+                self.string()
             }
             b'[' => self.array(depth),
             b'n' => self.literal(b"null", b"null"),
@@ -344,7 +350,7 @@ fn string_end(text: &[u8], start: usize) -> usize {
 
 fn value_end(text: &[u8], start: usize) -> usize {
     let mut index = start;
-    if text[index] == OBJECT_MARK {
+    if matches!(text[index], OBJECT_MARK | DATE_MARK) {
         index += 1;
     }
     match text[index] {
@@ -466,6 +472,31 @@ pub fn unescape(token: &[u8]) -> Cow<'_, str> {
         }
     }
     Cow::Owned(String::from_utf8_lossy(&res).into_owned())
+}
+
+/// `${value}`
+pub fn template_text(token: Option<&[u8]>) -> String {
+    let token = token.unwrap_or(UNDEFINED);
+    match token[0] {
+        b'"' => unescape(token).into_owned(),
+        b'{' | OBJECT_MARK => "[object Object]".to_string(),
+        b'[' => {
+            // items are joined, nulls are empty
+            let items: Vec<Box<RawValue>> = serde_json::from_slice(token).unwrap_or_default();
+            let items = items.iter().map(|x| match x.get() {
+                "null" => String::new(),
+                item => template_text(Some(item.as_bytes())),
+            });
+            items.collect::<Vec<_>>().join(",")
+        }
+        _ => String::from_utf8_lossy(token).into_owned(),
+    }
+}
+
+/// Milliseconds since 1970, `text` was created by Date.toISOString.
+pub fn parse_iso_date(text: &str) -> Option<i64> {
+    let date = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    Some(date.timestamp_millis())
 }
 
 #[cfg(test)]
