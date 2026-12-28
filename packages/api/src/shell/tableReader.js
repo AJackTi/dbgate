@@ -26,7 +26,10 @@ async function tableReader({ connection, systemConnection, pureName, schemaName,
     // @ts-ignore
     logger.info(`DBGM-00064 Reading collection ${fullNameToString(fullName)}`);
     // @ts-ignore
-    return await driver.readQuery(dbhan, JSON.stringify(fullName));
+    return await nativeCopyReader(
+      { type: 'document', connection, connectionMode: 'read', systemConnection, sql: JSON.stringify(fullName) },
+      () => driver.readQuery(dbhan, JSON.stringify(fullName))
+    );
   }
 
   const query = `select * from ${quoteFullName(driver.dialect, fullName)}`;

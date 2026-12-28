@@ -27,8 +27,11 @@ const isDelimiter = value => value == null || (/^[\x01-\x7f]$/.test(value) && !/
 // lodash understands these characters as a path to a nested value
 const isPropertyName = name => _.isString(name) && !/[.[\]]/.test(name);
 
+const isNewConnection = ({ connection, systemConnection }) => _.isPlainObject(connection) && !systemConnection;
+
 const isSupportedReader = {
-  query: ({ connection, systemConnection }) => _.isPlainObject(connection) && !systemConnection,
+  query: isNewConnection,
+  document: options => isNewConnection(options) && !!requireEngineDriver(options.connection).createSidecarRequest,
   jsonl: isUtf8,
   csv: options => isUtf8(options) && isDelimiter(options.delimiter),
 };
@@ -107,10 +110,10 @@ async function nativeCopyWriter(options, openStreams) {
 }
 
 /** `writable` is not changed, it does nothing until the first row is written. It also prepares the table for the sidecar. */
-function nativeCopyTableWriter(writable, { connection, driver, dbhan, pureName }) {
+function nativeCopyTableWriter(writable, { connection, ...options }) {
   if (getRustSidecarPath() && _.isPlainObject(connection)) {
     writable[NATIVE_COPY] = {
-      options: { type: 'table', connection, connectionMode: 'write', driver, dbhan, pureName, writable },
+      options: { type: 'table', connection, connectionMode: 'write', writable, ...options },
       openStreams: () => writable,
     };
   }
@@ -181,6 +184,14 @@ async function prepareTable(options, header) {
   };
 }
 
+/** Script or a query in JSON as a request for the sidecar, null when it has to be processed by the JS driver */
+function getDocumentRequest({ connection, sql, query }) {
+  const driver = requireEngineDriver(connection);
+  const message = query ? { msgtype: 'readJsonQuery', query } : { msgtype: 'readQuery', sql };
+  const request = driver.createSidecarRequest?.(message);
+  return request ? JSON.stringify(request) : null;
+}
+
 /** Conversions of values for SQL Server, which depend on the JS engine and its time zone */
 function convertDates({ times = [], texts = [], locals = [] }) {
   return {
@@ -202,7 +213,7 @@ function createCopyError({ error, invalidJson }) {
 }
 
 /** @returns {Promise<boolean>} false when it has to be done by the JS implementation, nothing was written yet */
-function runCopyProcess(message, { prepare, onProgress }) {
+function runCopyProcess(message, { prepare, onProgress, driver }) {
   return new Promise((resolve, reject) => {
     const child = spawn(getRustSidecarPath(), ['copyProcess'], {
       stdio: ['pipe', 'pipe', 'inherit'],
@@ -240,6 +251,9 @@ function runCopyProcess(message, { prepare, onProgress }) {
         case 'copyConvertDates':
           send(convertDates(message));
           break;
+        case 'copyConvertDocuments':
+          send({ documents: driver.createSidecarDocuments(message.rows) });
+          break;
         case 'copyProgress':
           onProgress(message);
           break;
@@ -276,10 +290,14 @@ async function runNativeCopy(input, output, { columns, reporter }) {
   /** @type {any} */
   let sidecarReader = _.pick(reader, ['type', 'fileName', 'delimiter', 'limitRows']);
   if (reader.type == 'csv') sidecarReader.header = !!reader.header;
-  if (reader.type == 'query') {
-    const connection = await resolveCopyConnection(reader);
+  if (reader.type == 'query' || reader.type == 'document') {
+    const isDocument = requireEngineDriver(reader.connection).databaseEngineTypes?.includes('document');
+    // names of properties can be created from instances of BSON classes
+    if (reader.query && writer.jsonStyle == 'object') return false;
+    const sql = isDocument ? getDocumentRequest(reader) : reader.sql;
+    const connection = sql != null && (await resolveCopyConnection(reader));
     if (!connection) return false;
-    sidecarReader = { type: 'query', sql: reader.sql, structure: reader.structure, connection };
+    sidecarReader = { type: 'query', sql, structure: reader.structure, connection };
   }
   /** @type {any} */
   let sidecarWriter;
@@ -289,7 +307,9 @@ async function runNativeCopy(input, output, { columns, reporter }) {
   if (writable) {
     const connection = await resolveCopyConnection(writer);
     if (!connection) return false;
-    sidecarWriter = { type: 'table', connection };
+    sidecarWriter = writer.driver.createSidecarDocuments
+      ? { type: 'collection', connection, ..._.pick(writer, ['pureName', 'createStringId']) }
+      : { type: 'table', connection };
     prepare = header => prepareTable(writer, header);
     // the stream is not used, errors are handled when preparing the table
     writable.on('error', () => {});
@@ -304,16 +324,16 @@ async function runNativeCopy(input, output, { columns, reporter }) {
   let writtenRows = 0;
   const onProgress = message => {
     if (message.readRows > readRows) reporter?.add(message.readRows - readRows);
-    if (message.writtenRows > writtenRows) writable?.rowsReporter.add(message.writtenRows - writtenRows);
+    if (message.writtenRows > writtenRows) writable?.rowsReporter?.add(message.writtenRows - writtenRows);
     ({ readRows, writtenRows } = message);
   };
   const isFinished = await runCopyProcess(
     { reader: sidecarReader, writer: sidecarWriter, columns },
-    { prepare, onProgress }
+    { prepare, onProgress, driver: writer.driver }
   );
   if (isFinished) {
     reporter?.finish();
-    writable?.rowsReporter.finish();
+    writable?.rowsReporter?.finish();
   }
   return isFinished;
 }

@@ -9,6 +9,7 @@ const { ObjectId } = require('mongodb');
 const { EJSON, Binary } = require('bson');
 const { serializeJsTypesForJsonStringify, deserializeJsTypesFromJsonParse, getLogger } = require('dbgate-tools');
 const createBulkInsertStream = require('./createBulkInsertStream');
+const { createSidecarRequest, createSidecarDocuments } = require('./sidecarRequests');
 const {
   convertToMongoCondition,
   convertToMongoAggregate,
@@ -529,6 +530,10 @@ const drivers = driverBases.map((driverBase) => ({
   async writeTable(dbhan, name, options) {
     return createBulkInsertStream(this, stream, dbhan, name, options);
   },
+  createSidecarRequest(message) {
+    return createSidecarRequest(message, { ObjectId: ObjectId.createFromHexString, BinData });
+  },
+  createSidecarDocuments,
   async getVersion(dbhan) {
     const status = await dbhan.getDatabase().admin().serverInfo();
     return {

@@ -9,7 +9,7 @@ use crate::ipc;
 use crate::mssql::bulk::BulkTable;
 use crate::sqltree::Dialect;
 use crate::tls::TlsOptions;
-use crate::{mssql, mysql, pg, sqlite};
+use crate::{mongo, mssql, mysql, pg, sqlite};
 
 /// Error or notice sent by the server.
 #[derive(Debug, Clone, Default)]
@@ -105,6 +105,8 @@ pub trait ResultHandler {
     /// When it is an error, the query fails also with the same error.
     fn message(&mut self, _message: &ScriptMessage) {}
     fn database_changed(&mut self, _name: &str) {}
+    /// The query will fail, `info` is sent instead of its error.
+    fn failed(&mut self, _info: Value) {}
     /// Called when the server has not sent anything for a while.
     fn idle(&mut self) {}
 }
@@ -189,6 +191,10 @@ pub trait Driver: Send {
     /// Loads rows into the table created by `create_bulk_table`, all of them or nothing.
     fn bulk_load(&mut self, _sql: &str, _payload: &[u8]) -> Result<(), DbError> {
         Err(DbError::from_text("DBGM-00000 Bulk load is not supported"))
+    }
+    /// Request for a document database, returns its result as JSON.
+    fn document_request(&mut self, _request: &Value) -> Vec<u8> {
+        b"null".to_vec()
     }
 }
 
@@ -283,6 +289,7 @@ pub fn open(connection: &Value) -> Result<Box<dyn Driver>, ConnectFailure> {
         )?),
         sqlite::driver::ENGINE => Box::new(sqlite::driver::SqliteDriver::open(connection)?),
         mssql::driver::ENGINE => Box::new(mssql::driver::MssqlDriver::open(connection)?),
+        mongo::driver::ENGINE => Box::new(mongo::driver::MongoDriver::open(connection)?),
         other => {
             return Err(ConnectFailure::Unsupported(format!("engine {other}")));
         }

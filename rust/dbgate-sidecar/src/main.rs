@@ -7,6 +7,7 @@ mod db;
 mod grid;
 mod ipc;
 mod jsl;
+mod mongo;
 mod mssql;
 mod mysql;
 mod net;

@@ -171,10 +171,13 @@ impl Session<'_> {
                 error: None,
                 start_line: item["startLine"].as_u64(),
                 has_reported_error: false,
+                failure: None,
             };
             let res = connection.stream(sql, statements, &mut handler);
             handler.close_recordset();
-            if let Some(err) = res.as_ref().err().filter(|_| !handler.has_reported_error) {
+            if let Some(info) = handler.failure.take() {
+                send_info(info);
+            } else if let Some(err) = res.as_ref().err().filter(|_| !handler.has_reported_error) {
                 let line = connection
                     .error_line(sql, err)
                     .and_then(|line| Some(item["startLine"].as_u64()? + line));
@@ -272,6 +275,8 @@ struct StreamHandler<'a> {
     start_line: Option<u64>,
     /// The query has failed with an error, which was already sent as a message
     has_reported_error: bool,
+    /// Message sent instead of the error of the query
+    failure: Option<Value>,
 }
 
 impl StreamHandler<'_> {
@@ -290,8 +295,13 @@ impl ResultHandler for StreamHandler<'_> {
         if self.error.is_some() {
             return;
         }
-        let columns = enrich_columns(self.replies, self.sql, columns.clone());
-        let mut header = json!({ "columns": columns, "__isStreamHeader": true });
+        let mut header = if columns.is_object() {
+            // structure of a document database
+            columns.clone()
+        } else {
+            json!({ "columns": enrich_columns(self.replies, self.sql, columns.clone()) })
+        };
+        header["__isStreamHeader"] = json!(true);
         if include_engine {
             header["engine"] = json!(self.engine);
         }
@@ -369,6 +379,10 @@ impl ResultHandler for StreamHandler<'_> {
 
     fn database_changed(&mut self, name: &str) {
         ipc::send(json!({ "msgtype": "changedCurrentDatabase", "database": name }));
+    }
+
+    fn failed(&mut self, info: Value) {
+        self.failure = Some(info);
     }
 
     fn idle(&mut self) {

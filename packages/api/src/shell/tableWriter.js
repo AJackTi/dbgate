@@ -31,7 +31,13 @@ async function tableWriter({ connection, schemaName, pureName, driver, systemCon
   try {
     const writable = await driver.writeTable(dbhan, { schemaName, pureName }, options);
     if (systemConnection || options.commitAfterInsert) return writable;
-    return nativeCopyTableWriter(writable, { connection, driver, dbhan, pureName });
+    return nativeCopyTableWriter(writable, {
+      connection,
+      driver,
+      dbhan,
+      pureName,
+      createStringId: options.createStringId,
+    });
   } catch (err) {
     if (options.progressName) {
       process.send({

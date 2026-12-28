@@ -81,7 +81,11 @@ impl Normalizer<'_> {
             b'{' => self.object(depth),
             OBJECT_MARK if depth == 1 => {
                 self.literal(&[OBJECT_MARK], &[OBJECT_MARK])?;
-                self.object(depth)
+                // text is created by the function toJSON of some objects
+                match self.peek() {
+                    Some(b'"') => self.string(),
+                    _ => self.object(depth),
+                }
             }
             DATE_MARK if depth == 1 && self.input.get(self.position + 1) == Some(&b'"') => {
                 self.literal(&[DATE_MARK], &[DATE_MARK])?;
@@ -495,6 +499,13 @@ pub fn template_text(token: Option<&[u8]>) -> String {
 
 /// Milliseconds since 1970, `text` was created by Date.toISOString.
 pub fn parse_iso_date(text: &str) -> Option<i64> {
+    if text.starts_with(['+', '-']) {
+        // years with 6 digits, chrono doesn't support all of them. The calendar repeats every 400 years.
+        let year: i64 = text.get(..7)?.parse().ok()?;
+        let same = format!("{:04}{}", year.rem_euclid(400) + 2000, text.get(7..)?);
+        let periods = year.div_euclid(400) - 5;
+        return Some(parse_iso_date(&same)? + periods * 146_097 * 86_400_000);
+    }
     let date = chrono::DateTime::parse_from_rfc3339(text).ok()?;
     Some(date.timestamp_millis())
 }
@@ -506,6 +517,15 @@ mod tests {
     fn text(input: &str) -> Result<String, InvalidJson> {
         let mut out = vec![];
         normalize(&mut out, input.as_bytes()).map(|()| String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(parse_iso_date("1970-01-01T00:00:00.005Z"), Some(5));
+        let last = 8_640_000_000_000_000;
+        assert_eq!(parse_iso_date("+275760-09-13T00:00:00.000Z"), Some(last));
+        assert_eq!(parse_iso_date("-271821-04-20T00:00:00.000Z"), Some(-last));
+        assert_eq!(parse_iso_date("x"), None);
     }
 
     #[test]
