@@ -665,6 +665,10 @@ impl<'a> BulkTableWriter<'a> {
             let missing = self.parent.convert_dates(missing)?;
             self.conversions.times.extend(missing.times);
             self.conversions.texts.extend(missing.texts);
+            self.conversions.locals.extend(missing.locals);
+            if missing.has_same_zone.is_some() {
+                self.conversions.has_same_zone = missing.has_same_zone;
+            }
         }
     }
 
@@ -681,6 +685,9 @@ impl<'a> BulkTableWriter<'a> {
     }
 
     fn send(&mut self, table: &BulkTable) -> WriteResult {
+        if table.metadata_error.is_some() {
+            return Ok(self.load(table, &[], 0)?);
+        }
         let ConvertedRows {
             data,
             mut ends,
@@ -715,7 +722,10 @@ impl<'a> BulkTableWriter<'a> {
         self.rows.clear();
         self.row_ends.clear();
         if self.conversions.len() > MAX_CACHED_CONVERSIONS {
-            self.conversions = JsConversions::default();
+            self.conversions = JsConversions {
+                has_same_zone: self.conversions.has_same_zone,
+                ..JsConversions::default()
+            };
         }
         Ok(())
     }

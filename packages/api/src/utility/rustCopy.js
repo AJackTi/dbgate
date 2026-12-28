@@ -181,8 +181,12 @@ async function prepareTable(options, header) {
 }
 
 /** Conversions of values for SQL Server, which depend on the JS engine and its time zone */
-function convertDates({ times, texts }) {
-  return { times: times.map(x => Date.parse(x)), texts: texts.map(x => new Date(x).toString()) };
+function convertDates({ times = [], texts = [], locals = [] }) {
+  return {
+    times: times.map(x => Date.parse(x)),
+    texts: texts.map(x => new Date(x).toString()),
+    locals: locals.map(x => [-new Date(x).getTimezoneOffset(), new Date(x).getFullYear()]),
+  };
 }
 
 function createCopyError({ error, invalidJson }) {

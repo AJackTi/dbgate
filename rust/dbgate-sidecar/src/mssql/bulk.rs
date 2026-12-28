@@ -22,15 +22,20 @@ pub struct JsConversions {
     pub times: HashMap<Vec<u8>, Option<i64>>,
     /// Results of Date.toString
     pub texts: HashMap<Vec<u8>, String>,
+    /// Local time of dates, used only if this process has a different time zone
+    pub locals: HashMap<i64, LocalInfo>,
+    /// Has this process the same time zone as the JS engine? It can miss the database of time zones, eg. in Docker.
+    pub has_same_zone: Option<bool>,
+    pub needs_zone: bool,
 }
 
 impl JsConversions {
     pub fn is_empty(&self) -> bool {
-        self.times.is_empty() && self.texts.is_empty()
+        self.len() == 0 && !self.needs_zone
     }
 
     pub fn len(&self) -> usize {
-        self.times.len() + self.texts.len()
+        self.times.len() + self.texts.len() + self.locals.len()
     }
 }
 
@@ -54,9 +59,9 @@ enum Kind {
     SmallDateTime,
     DateTime2,
     DateTimeOffset,
-    /// Flag is set for types sent in chunks
     Char {
         is_unicode: bool,
+        /// Sent in chunks
         is_max: bool,
     },
     Text {
@@ -410,10 +415,14 @@ impl ValueWriter<'_> {
     fn write(&mut self, token: &[u8]) -> ValueResult<()> {
         match &self.column.kind {
             Kind::Char { is_unicode, is_max } => {
-                // the same conversion of empty values as in createTediousBulkInsertStream
-                if !is_truthy(token) {
+                // createTediousBulkInsertStream converts values for types with "char" in the name, varchar is BIGVARCHR
+                let is_converted = self.column.column.type_id != VAR_CHAR;
+                if is_null(token) || (is_converted && !is_truthy(token)) {
                     self.put_null_length(*is_max);
                     return Ok(());
+                }
+                if !is_converted && token[0] != b'"' {
+                    return Err("Invalid string.".to_string());
                 }
                 self.write_chars(token, *is_unicode, *is_max)
             }
@@ -532,8 +541,10 @@ impl ValueWriter<'_> {
         if is_max {
             self.out[start..start + 8].copy_from_slice(&(-2i64).to_le_bytes());
             self.out[start + 8..data_start].copy_from_slice(&(length as u32).to_le_bytes());
-            // end of chunks
-            self.out.extend_from_slice(&[0; 4]);
+            // empty chunk is the last one
+            if length > 0 {
+                self.out.extend_from_slice(&[0; 4]);
+            }
         } else {
             let length =
                 u16::try_from(length).map_err(|_| serialization_error(&self.column.name))?;
@@ -647,8 +658,18 @@ impl ValueWriter<'_> {
             return Some(parse_iso_date(&unescape(iso)));
         }
         if token[0] == b'"' {
-            if let Some(time) = parse_date(&unescape(token)) {
-                return Some(Some(time));
+            match (parse_date(&unescape(token)), self.known.has_same_zone) {
+                (Some(ParsedDate::Time(time)), _) => return Some(Some(time)),
+                (Some(ParsedDate::Local(_)), None) => {
+                    self.missing.needs_zone = true;
+                    return None;
+                }
+                (Some(ParsedDate::Local(time)), Some(true)) => {
+                    if let Some(time) = from_local_time(&time) {
+                        return Some(Some(time));
+                    }
+                }
+                _ => {}
             }
         }
         if let Some(time) = self.known.times.get(token) {
@@ -656,6 +677,24 @@ impl ValueWriter<'_> {
         }
         self.missing.times.insert(token.to_vec(), None);
         None
+    }
+
+    /// None when the answer of the parent process is needed
+    fn local_info(&mut self, time: i64) -> Option<LocalInfo> {
+        match self.known.has_same_zone {
+            Some(true) => Some(LocalInfo::new(time)),
+            Some(false) => {
+                let res = self.known.locals.get(&time).copied();
+                if res.is_none() {
+                    self.missing.locals.insert(time, LocalInfo::default());
+                }
+                res
+            }
+            None => {
+                self.missing.needs_zone = true;
+                None
+            }
+        }
     }
 
     fn write_date(&mut self, token: &[u8]) -> ValueResult<()> {
@@ -678,13 +717,30 @@ impl ValueWriter<'_> {
         })?;
         let day = value.div_euclid(MS_PER_DAY);
         let time = value.rem_euclid(MS_PER_DAY);
-        let range = match kind {
-            Kind::DateTime => DAY_1753..DAY_10000,
-            Kind::SmallDateTime => DAY_1900..DAY_2079,
-            _ => DAY_YEAR_ONE..DAY_10000,
+        let (days, years) = match kind {
+            Kind::DateTime => (DAY_1753..DAY_10000, 1753..=9999),
+            Kind::SmallDateTime => (DAY_1900..DAY_2079, 1900..=2079),
+            _ => (DAY_YEAR_ONE..DAY_10000, 1..=9999),
         };
-        if !is_time && !range.contains(&day) {
-            return Err("Out of range.".to_string());
+        // tedious checks the local year, but it writes UTC
+        let is_limit = !(days.start + 1..days.end - 1).contains(&day);
+        let mut offset = 0;
+        if matches!(kind, Kind::DateTimeOffset) || (is_limit && !is_time) {
+            let Some(local) = self.local_info(value) else {
+                return Ok(());
+            };
+            let after_limit = matches!(self.column.kind, Kind::SmallDateTime)
+                && local.year == 2079
+                && value + i64::from(local.offset_minutes) * 60_000 >= DAY_2079 * MS_PER_DAY;
+            if !years.contains(&local.year) || after_limit {
+                return Err("Out of range.".to_string());
+            }
+            offset = local.offset_minutes;
+        }
+        let kind = &self.column.kind;
+        // other dates out of range are refused by the server
+        if matches!(kind, Kind::SmallDateTime) && u16::try_from(day - DAY_1900).is_err() {
+            return Err(serialization_error(&self.column.name));
         }
 
         let scale = self.column.column.scale;
@@ -702,7 +758,7 @@ impl ValueWriter<'_> {
             Kind::Time => self.put(time_bytes),
             Kind::DateTime2 => self.put(&[time_bytes, day_bytes].concat()),
             Kind::DateTimeOffset => {
-                let offset = local_offset_minutes(value).to_le_bytes();
+                let offset = offset.to_le_bytes();
                 self.put(&[time_bytes, day_bytes, &offset].concat());
             }
             Kind::SmallDateTime => {
@@ -768,7 +824,10 @@ mod tests {
             out: &mut out,
             column: &column,
             charset: Charset::Utf8,
-            known: &JsConversions::default(),
+            known: &JsConversions {
+                has_same_zone: Some(true),
+                ..JsConversions::default()
+            },
             missing: &mut missing,
         }
         .write(token.as_bytes())?;

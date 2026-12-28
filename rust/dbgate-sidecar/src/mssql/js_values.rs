@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use chrono::{Local, LocalResult, NaiveDate, Offset, TimeZone};
+use chrono::{DateTime, Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone};
 
 use crate::copy::json::{parse_iso_date, template_text, unescape};
 use crate::rows::DATE_MARK;
@@ -142,6 +142,16 @@ fn is_number(token: &[u8]) -> bool {
     matches!(token[0], b'0'..=b'9' | b'-' | b'N' | b'I')
 }
 
+/// V8 returns only the beginning of long values in error messages.
+fn shorten_for_error(text: &str) -> Cow<'_, str> {
+    const MAX_LENGTH: usize = 1000;
+    if text.len() <= MAX_LENGTH || text.encode_utf16().count() <= MAX_LENGTH {
+        return Cow::Borrowed(text);
+    }
+    let units: Vec<u16> = text.encode_utf16().take(MAX_LENGTH).collect();
+    Cow::Owned(String::from_utf16_lossy(&units) + "…")
+}
+
 /// BigInt(value), big values are limited to the range of i128. Error is the same as in V8.
 pub fn to_bigint(token: &[u8]) -> Result<i128, String> {
     let limited = |digits: &str, radix: u32| {
@@ -174,14 +184,25 @@ pub fn to_bigint(token: &[u8]) -> Result<i128, String> {
     }
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     if digits.is_empty() || !digits.bytes().all(|x| x.is_ascii_digit()) {
-        return Err(format!("Cannot convert {original} to a BigInt"));
+        return Err(format!(
+            "Cannot convert {} to a BigInt",
+            shorten_for_error(&original)
+        ));
     }
     let value = limited(digits, 10);
     Ok(if text.starts_with('-') { -value } else { value })
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ParsedDate {
+    /// Milliseconds since 1970
+    Time(i64),
+    /// Without a time zone
+    Local(NaiveDateTime),
+}
+
 /// Date.parse(text) of the common formats, None when it has to be done by the parent process.
-pub fn parse_date(text: &str) -> Option<i64> {
+pub fn parse_date(text: &str) -> Option<ParsedDate> {
     let bytes = text.as_bytes();
     let number = |start: usize, length: usize| -> Option<u32> {
         let digits = bytes.get(start..start + length)?;
@@ -197,7 +218,8 @@ pub fn parse_date(text: &str) -> Option<i64> {
     }
     let date = NaiveDate::from_ymd_opt(year as i32, number(5, 2)?, number(8, 2)?)?;
     if bytes.len() == 10 {
-        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis());
+        let time = date.and_hms_opt(0, 0, 0)?.and_utc();
+        return Some(ParsedDate::Time(time.timestamp_millis()));
     }
     if !matches!(bytes[10], b'T' | b' ') || !has_separators(&[(13, b':')]) {
         return None;
@@ -225,11 +247,8 @@ pub fn parse_date(text: &str) -> Option<i64> {
     let time = date.and_hms_milli_opt(number(11, 2)?, number(14, 2)?, seconds, milliseconds)?;
     let utc = time.and_utc().timestamp_millis();
     match &bytes[position..] {
-        b"" => match Local.from_local_datetime(&time) {
-            LocalResult::Single(x) | LocalResult::Ambiguous(x, _) => Some(x.timestamp_millis()),
-            LocalResult::None => None,
-        },
-        b"Z" => Some(utc),
+        b"" => Some(ParsedDate::Local(time)),
+        b"Z" => Some(ParsedDate::Time(utc)),
         zone @ ([sign @ (b'+' | b'-'), _, _] | [sign @ (b'+' | b'-'), _, _, b':', _, _]) => {
             let hours = number(position + 1, 2).filter(|x| *x < 24)?;
             let minutes = match zone.len() {
@@ -237,20 +256,53 @@ pub fn parse_date(text: &str) -> Option<i64> {
                 _ => number(position + 4, 2).filter(|x| *x < 60)?,
             };
             let offset = i64::from(hours * 60 + minutes) * 60_000;
-            Some(if *sign == b'+' {
+            Some(ParsedDate::Time(if *sign == b'+' {
                 utc - offset
             } else {
                 utc + offset
-            })
+            }))
         }
         _ => None,
     }
 }
 
-/// -Date.getTimezoneOffset()
-pub fn local_offset_minutes(milliseconds: i64) -> i16 {
-    let time = Local.timestamp_millis_opt(milliseconds).single();
-    time.map_or(0, |x| (x.offset().fix().local_minus_utc() / 60) as i16)
+/// None for times skipped by daylight saving
+pub fn from_local_time(time: &NaiveDateTime) -> Option<i64> {
+    match Local.from_local_datetime(time) {
+        LocalResult::Single(x) => Some(x.timestamp_millis()),
+        // chrono doesn't return them ordered by time
+        LocalResult::Ambiguous(x, y) => Some(x.min(y).timestamp_millis()),
+        LocalResult::None => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct LocalInfo {
+    /// -Date.getTimezoneOffset()
+    pub offset_minutes: i16,
+    /// Date.getFullYear()
+    pub year: i32,
+}
+
+impl LocalInfo {
+    pub fn new(milliseconds: i64) -> LocalInfo {
+        let time = DateTime::from_timestamp_millis(milliseconds).unwrap_or_default();
+        let offset = Local.offset_from_utc_datetime(&time.naive_utc()).fix();
+        LocalInfo {
+            offset_minutes: (offset.local_minus_utc() / 60) as i16,
+            year: time.with_timezone(&offset).year(),
+        }
+    }
+}
+
+/// Times used for finding out, whether this process has the same time zone as the JS engine
+pub fn time_zone_samples() -> impl Iterator<Item = i64> {
+    const DAY: i64 = 86_400_000;
+    // years 1850-2060 and also 1000 and 2500
+    (-43_800..32_900)
+        .step_by(10)
+        .chain([-354_285, 193_535])
+        .map(|x| x * DAY)
 }
 
 #[cfg(test)]
@@ -295,7 +347,12 @@ mod tests {
     #[test]
     fn dates() {
         let day = 1_704_153_600_000;
+        let parse_date = |text: &str| match super::parse_date(text)? {
+            ParsedDate::Time(time) => Some(time),
+            ParsedDate::Local(time) => Some(-time.and_utc().timestamp_millis()),
+        };
         assert_eq!(parse_date("2024-01-02"), Some(day));
+        assert_eq!(parse_date("2024-01-02 00:00"), Some(-day));
         assert_eq!(parse_date("2024-01-02T01:00Z"), Some(day + 3_600_000));
         assert_eq!(
             parse_date("2024-01-02 01:00:00.1239+01:00"),
