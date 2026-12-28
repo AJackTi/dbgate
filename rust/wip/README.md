@@ -5,7 +5,6 @@ used by the build. This directory will be deleted when the parts are merged.
 
 | Patch | Part | Base commit |
 |---|---|---|
-| `oracle.patch` | Oracle | `89a3006` |
 | `formats.patch` | Excel, XML, DBF and zipped files | `f97aa24` |
 
 Restore: `git checkout -b <branch> <base commit>` and `git apply rust/wip/<patch>` (copy the patch elsewhere first, it is

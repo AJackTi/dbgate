@@ -40,6 +40,7 @@ fn write_bytes(out: &mut Vec<u8>, dialect: OutputDialect, bytes: impl Iterator<I
         Some(Dialect::Mysql) => (b"unhex('", b"')"),
         Some(Dialect::Sqlite) => (b"x'", b"'"),
         Some(Dialect::Mssql) => (b"0x", b""),
+        Some(Dialect::Oracle) => (b"HEXTORAW('", b"')"),
         None => return out.extend_from_slice(b"NULL"),
     };
     out.extend_from_slice(start);

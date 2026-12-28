@@ -218,6 +218,7 @@ impl Writer for SqlWriter<'_> {
                     "mysql" => Some(Dialect::Mysql),
                     "sqlite" => Some(Dialect::Sqlite),
                     "mssql" => Some(Dialect::Mssql),
+                    "oracle" => Some(Dialect::Oracle),
                     _ => None,
                 },
                 table: reply["table"].as_str().unwrap_or_default().to_string(),

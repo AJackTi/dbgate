@@ -20,6 +20,7 @@ const DIALECTS = {
   'mariadb@dbgate-plugin-mysql': 'mysql',
   'sqlite@dbgate-plugin-sqlite': 'sqlite',
   'mssql@dbgate-plugin-mssql': 'mssql',
+  'oracle@dbgate-plugin-oracle': 'oracle',
 };
 
 const isUtf8 = ({ encoding }) => ['utf-8', 'utf8'].includes(encoding?.toLowerCase());
@@ -305,6 +306,8 @@ async function runNativeCopy(input, output, { columns, reporter }) {
   let prepare = async header => prepareSqlScript(writer, header);
   const { writable } = writer;
   if (writable) {
+    // rows are inserted with bind variables
+    if (DIALECTS[writer.driver.engine] == 'oracle') return false;
     const connection = await resolveCopyConnection(writer);
     if (!connection) return false;
     sidecarWriter = writer.driver.createSidecarDocuments

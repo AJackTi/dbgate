@@ -1,5 +1,5 @@
 // Compares JS processes with the Rust sidecar, see rust/README.md. Usage:
-// node benchmark.js [postgres|mysql|mariadb|sqlite|mssql] [copy]
+// node benchmark.js [postgres|mysql|mariadb|sqlite|mssql|oracle] [copy]
 // Import and export are measured with the parameter `copy`.
 const fs = require('fs');
 const os = require('os');
@@ -12,28 +12,35 @@ const {
   mysqlServers,
   mssql,
   sqlite,
+  oracle,
   childEnv,
 } = require('./harness');
 
-const database = `sidecar_bench_${process.pid}`;
-const RUNS = Number(process.env.RUNS || 5);
-const SESSION_ROWS = 500000;
-const QUERY_ROWS = 50000;
 const COPY_ROWS = 200000;
 
 const engineName = process.argv[2] || 'postgres';
+const isOracle = engineName == 'oracle';
+// names in Oracle are in upper case
+const database = isOracle ? `SIDECAR_BENCH_${process.pid}` : `sidecar_bench_${process.pid}`;
+const RUNS = Number(process.env.RUNS || 5);
+const SESSION_ROWS = Number(process.env.SESSION_ROWS || 500000);
+const QUERY_ROWS = 50000;
+
 const mysqlServer = mysqlServers.find(x => x.name == engineName);
 const isMssql = engineName == 'mssql' && mssql;
-if (!['postgres', 'sqlite'].includes(engineName) && !mysqlServer && !isMssql)
+if (!['postgres', 'sqlite'].includes(engineName) && !mysqlServer && !isMssql && !(isOracle && oracle))
   throw new Error(`Server ${engineName} is not configured`);
 const sqliteFile = path.join(os.tmpdir(), `${database}.db`);
-const connection =
+let connection =
   engineName == 'sqlite'
     ? { ...sqlite.connection, databaseFile: sqliteFile }
     : isMssql
       ? mssql.connection
       : (mysqlServer?.connection ?? postgresConnection);
-const selectRows = count => (isMssql ? `SELECT TOP ${count} * FROM bench` : `SELECT * FROM bench LIMIT ${count}`);
+const selectRows = count => {
+  if (isMssql) return `SELECT TOP ${count} * FROM bench`;
+  return `SELECT * FROM bench ${isOracle ? `FETCH FIRST ${count} ROWS ONLY` : `LIMIT ${count}`}`;
+};
 const COPY_TABLE_SQL = `CREATE TABLE bench_copy AS SELECT * FROM bench WHERE id <= ${COPY_ROWS}`;
 
 async function createPostgresDatabase() {
@@ -125,6 +132,24 @@ async function createMssqlDatabase() {
   };
 }
 
+async function createOracleDatabase() {
+  const user = await oracle.createUser(database);
+  connection = user.connection;
+  await user.run(
+    `CREATE TABLE bench AS SELECT x AS id, 'name ' || x AS name, rawtohex(standard_hash(x, 'MD5')) AS hash,
+       x * 1.25 AS price, x * 1000 AS big, mod(x, 3) AS flag, TIMESTAMP '2024-01-01 00:00:00' + x / 1440 AS created,
+       CASE WHEN mod(x, 5) = 0 THEN NULL ELSE x / 7 END AS ratio
+     FROM (SELECT (a.l - 1) * 1000 + b.l AS x FROM (SELECT level l FROM dual CONNECT BY level <= ${SESSION_ROWS / 1000}) a,
+       (SELECT level l FROM dual CONNECT BY level <= 1000) b)`
+  );
+  await user.run(
+    `BEGIN FOR i IN 1..200 LOOP
+       EXECUTE IMMEDIATE 'CREATE TABLE t_' || i || ' (id integer PRIMARY KEY, a int, b varchar2(20), c timestamp, d number(10,2))';
+     END LOOP; END;`
+  );
+  return () => user.drop();
+}
+
 const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
 
 /** Private memory: pages shared between Node processes are not included */
@@ -179,7 +204,7 @@ async function runSession(implementation) {
   const cpu = cpuSeconds(pid);
   const time = await measure(async () => {
     session.send({ msgtype: 'executeQuery', sql: selectRows(SESSION_ROWS) });
-    const { rowCount } = await session.waitFor(x => x.msgtype == 'endrecordset' && x.rowCount > 1, 0, 120000);
+    const { rowCount } = await session.waitFor(x => x.msgtype == 'endrecordset' && x.rowCount > 1, 0, 900000);
     if (rowCount != SESSION_ROWS) throw new Error(`Unexpected row count ${rowCount}`);
   });
   const result = {
@@ -244,6 +269,7 @@ async function main() {
     postgres: createPostgresDatabase,
     sqlite: createSqliteDatabase,
     mssql: createMssqlDatabase,
+    oracle: createOracleDatabase,
   };
   const dropDatabase = await (createDatabase[engineName] ?? createMysqlDatabase)();
   try {

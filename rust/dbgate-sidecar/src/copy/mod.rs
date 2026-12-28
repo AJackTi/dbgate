@@ -61,6 +61,9 @@ impl From<io::Error> for CopyError {
 
 impl From<DbError> for CopyError {
     fn from(err: DbError) -> Self {
+        if let Some(reason) = err.unsupported_reason() {
+            return CopyError::Unsupported(reason.to_string());
+        }
         match err {
             DbError::Db(message) if message.fields.contains_key("message") => {
                 CopyError::Message(message.fields)

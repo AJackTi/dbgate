@@ -99,6 +99,61 @@ const mssql = process.env.MSSQL_HOST && {
   },
 };
 
+/**
+ * Oracle configured by environment variables ORACLE_HOST, ORACLE_PORT, ORACLE_SERVICE, ORACLE_USER, ORACLE_PASSWORD.
+ * The user has to be allowed to create users.
+ */
+const oracle = process.env.ORACLE_HOST && {
+  connection: {
+    engine: 'oracle@dbgate-plugin-oracle',
+    server: process.env.ORACLE_HOST,
+    port: process.env.ORACLE_PORT || '1521',
+    serviceName: process.env.ORACLE_SERVICE || 'FREEPDB1',
+    user: process.env.ORACLE_USER || 'system',
+    password: process.env.ORACLE_PASSWORD,
+  },
+  /** Client with the function `run`, which executes statements separated by lines with a slash */
+  async connectClient(login = {}) {
+    const { server, port, serviceName, user, password } = oracle.connection;
+    const connectString = `${server}:${port}/${serviceName}`;
+    const client = await packageRequire('oracledb').getConnection({ user, password, connectString, ...login });
+    const run = async sql => {
+      let rows;
+      for (const statement of sql.split(/^\/$/m)) {
+        if (statement.trim()) ({ rows } = await client.execute(statement.trim(), [], { autoCommit: true }));
+      }
+      return rows;
+    };
+    return { run, client, close: () => client.close() };
+  },
+  /** Creates a user, whose name is also the name of the database */
+  async createUser(name, password = 'Sidecar1Test') {
+    const admin = await oracle.connectClient();
+    await admin.run(`CREATE USER "${name}" IDENTIFIED BY "${password}" QUOTA UNLIMITED ON users
+/
+GRANT CONNECT, RESOURCE, CREATE VIEW, CREATE MATERIALIZED VIEW TO "${name}"`);
+    const login = { user: name, password };
+    return {
+      connection: { ...oracle.connection, ...login },
+      ...(await oracle.connectClient(login)),
+      async drop() {
+        await this.close();
+        // processes which have been just killed are still connected
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await admin.run(`DROP USER "${name}" CASCADE`);
+            break;
+          } catch (err) {
+            if (err.errorNum != 1940 || attempt >= 20) throw err;
+            await new Promise(resolve => setTimeout(resolve, 500));
+          }
+        }
+        await admin.close();
+      },
+    };
+  },
+};
+
 /** Uses the same library as the JS driver */
 const sqlite = {
   connection: { engine: 'sqlite@dbgate-plugin-sqlite' },
@@ -124,6 +179,8 @@ class TestProcess {
   constructor(implementation, processName, connectionOverride = {}) {
     this.connection = { ...connection, ...connectionOverride };
     this.jsForks = 0;
+    // the first queries of the Oracle catalog take several seconds on the server
+    this.timeout = this.connection.engine.startsWith('oracle') ? 60000 : 8000;
     const forkCounted = () => {
       this.jsForks += 1;
       return forkJs(processName);
@@ -148,7 +205,7 @@ class TestProcess {
   }
 
   /** Waits for a message received after the `from` position. */
-  waitFor(condition, from = 0, timeout = 8000) {
+  waitFor(condition, from = 0, timeout = this.timeout) {
     return new Promise((resolve, reject) => {
       const check = () => {
         const found = this.messages.slice(from).find(condition);
@@ -250,6 +307,7 @@ module.exports = {
   normalizeSessionMessages,
   mysqlServers,
   mssql,
+  oracle,
   sqlite,
   connection,
   childEnv,

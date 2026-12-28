@@ -9,7 +9,7 @@ use crate::ipc;
 use crate::mssql::bulk::BulkTable;
 use crate::sqltree::Dialect;
 use crate::tls::TlsOptions;
-use crate::{mongo, mssql, mysql, pg, sqlite};
+use crate::{mongo, mssql, mysql, oracle, pg, sqlite};
 
 /// Error or notice sent by the server.
 #[derive(Debug, Clone, Default)]
@@ -44,6 +44,24 @@ pub enum DbError {
 impl DbError {
     pub fn from_text(text: &str) -> DbError {
         DbError::Db(DbMessage::from_text(text))
+    }
+
+    /// Result of the query can be loaded only by the JS driver.
+    pub fn unsupported(reason: &str) -> DbError {
+        let mut message = DbMessage::from_text(&format!(
+            "DBGM-00000 Not supported by the Rust sidecar: {reason}"
+        ));
+        message
+            .fields
+            .insert("sidecarUnsupported".into(), json!(reason));
+        DbError::Db(message)
+    }
+
+    pub fn unsupported_reason(&self) -> Option<&str> {
+        match self {
+            DbError::Db(message) => message.get("sidecarUnsupported"),
+            DbError::Connection(_) => None,
+        }
     }
 }
 
@@ -290,6 +308,7 @@ pub fn open(connection: &Value) -> Result<Box<dyn Driver>, ConnectFailure> {
         sqlite::driver::ENGINE => Box::new(sqlite::driver::SqliteDriver::open(connection)?),
         mssql::driver::ENGINE => Box::new(mssql::driver::MssqlDriver::open(connection)?),
         mongo::driver::ENGINE => Box::new(mongo::driver::MongoDriver::open(connection)?),
+        oracle::driver::ENGINE => Box::new(oracle::driver::OracleDriver::open(connection)?),
         other => {
             return Err(ConnectFailure::Unsupported(format!("engine {other}")));
         }

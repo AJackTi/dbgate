@@ -19,6 +19,8 @@ const ALIVE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 struct Session<'a> {
     connection: Option<Box<dyn Driver>>,
+    /// Something was already executed, so the JS process cannot replace this one.
+    is_used: bool,
     jsl_directory: PathBuf,
     /// Responses to `enrichColumns` requests
     replies: &'a Receiver<Value>,
@@ -27,6 +29,7 @@ struct Session<'a> {
 pub fn run(messages: Receiver<Value>, replies: Receiver<Value>, watchdog: Arc<Watchdog>) {
     let mut session = Session {
         connection: None,
+        is_used: false,
         jsl_directory: PathBuf::new(),
         replies: &replies,
     };
@@ -69,6 +72,15 @@ fn send_error(message: &str) {
     send_info(json!({ "message": message, "severity": "error" }));
 }
 
+/// The first query is repeated by the JS process, when only its driver can load the result.
+fn exit_if_replaceable(res: &Result<(), DbError>, was_used: bool) {
+    let reason = res.as_ref().err().and_then(DbError::unsupported_reason);
+    if let Some(reason) = reason.filter(|_| !was_used) {
+        ipc::send(json!({ "msgtype": "sidecarUnsupported", "reason": reason }));
+        std::process::exit(0);
+    }
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -84,9 +96,10 @@ impl Session<'_> {
             ipc::send(json!({ "msgtype": "done", "skipFinishedMessage": true }));
             return Ok(());
         };
+        let was_used = std::mem::replace(&mut self.is_used, true);
         match msgtype {
-            "executeQuery" => self.execute_query(message),
-            "executeReader" => self.execute_reader(message),
+            "executeQuery" => self.execute_query(message, was_used),
+            "executeReader" => self.execute_reader(message, was_used),
             "executeControlCommand" => {
                 let command = message["command"].as_str().unwrap_or_default();
                 connection.execute(match command {
@@ -153,7 +166,7 @@ impl Session<'_> {
         }
     }
 
-    fn execute_query(&mut self, message: &Value) -> Result<(), DbError> {
+    fn execute_query(&mut self, message: &Value, mut was_used: bool) -> Result<(), DbError> {
         let connection = self.connection.as_mut().expect("checked by the caller");
         let mut result_index = 0;
         for item in message["sqlItems"].as_array().into_iter().flatten() {
@@ -174,6 +187,8 @@ impl Session<'_> {
                 failure: None,
             };
             let res = connection.stream(sql, statements, &mut handler);
+            exit_if_replaceable(&res, was_used);
+            was_used = true;
             handler.close_recordset();
             if let Some(info) = handler.failure.take() {
                 send_info(info);
@@ -181,12 +196,18 @@ impl Session<'_> {
                 let line = connection
                     .error_line(sql, err)
                     .and_then(|line| Some(item["startLine"].as_u64()? + line));
-                send_info(json!({
+                let mut info = json!({
                     "message": err.to_string(),
                     "line": line,
                     "time": now(),
                     "severity": "error",
-                }));
+                });
+                if let DbError::Db(DbMessage { fields }) = err {
+                    if let Some(offset) = fields.get("offset") {
+                        info["offset"] = offset.clone();
+                    }
+                }
+                send_info(info);
             }
             if let Some(error) = &handler.error {
                 send_error(error);
@@ -207,7 +228,7 @@ impl Session<'_> {
     }
 
     /// Stores result into a file with an ID which was created by the parent process.
-    fn execute_reader(&mut self, message: &Value) -> Result<(), DbError> {
+    fn execute_reader(&mut self, message: &Value, was_used: bool) -> Result<(), DbError> {
         let connection = self.connection.as_mut().expect("checked by the caller");
         let file_content;
         let sql = match message["fileName"].as_str() {
@@ -228,6 +249,7 @@ impl Session<'_> {
             error: None,
         };
         let res = connection.read(sql, &mut handler);
+        exit_if_replaceable(&res, was_used);
         if let Err(err) = &res {
             ipc::log(
                 "error",

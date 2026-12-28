@@ -244,6 +244,13 @@ impl DatabaseProcess {
             ))),
         };
         if let Err(err) = &res {
+            if let Some(reason) = err.unsupported_reason().filter(|_| msgtype != "runScript") {
+                // it is repeated by the JS driver
+                ipc::send(
+                    json!({ "msgtype": "sidecarUnsupported", "reason": reason, "msgid": msgid }),
+                );
+                return;
+            }
             ipc::send_response(msgid, json!({ "errorMessage": err.to_string() }));
         }
         exit_if_broken(&res);

@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { fork } = require('child_process');
-const { psql, connection: postgresConnection, mysqlServers, mssql, sqlite, childEnv } = require('./harness');
+const { psql, connection: postgresConnection, mysqlServers, mssql, sqlite, oracle, childEnv } = require('./harness');
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dbgate-copy-'));
 const file = name => path.join(directory, name);
@@ -1100,6 +1100,77 @@ for (const db of [...databases, ...(mssql ? [mssqlDatabase] : [])]) {
     if (db.name == 'mssql') testMssql({ connection, tableReader, compareTables });
   });
 }
+
+describe('Oracle', { skip: !oracle && 'ORACLE_HOST is not set' }, () => {
+  const name = `SIDECAR_COPY_${process.pid}`;
+  let user;
+  let connection;
+  before(async () => {
+    user = await oracle.createUser(name);
+    connection = { ...user.connection, database: name, defaultDatabase: name };
+    await user.run(fs.readFileSync(path.join(__dirname, 'schema-oracle.sql'), 'utf-8'));
+  });
+  after(() => user.drop());
+
+  test('export', async () => {
+    const readers = [
+      ...['DEPARTMENTS', 'ALL_TYPES', "Employees 's"].map(pureName => [
+        'tableReader',
+        { connection, schemaName: name, pureName },
+      ]),
+      ...[
+        'SELECT level AS id, rpad(level, mod(level, 50)) AS name FROM dual CONNECT BY level <= 12000',
+        'SELECT 1 AS id, 2 AS id, 3 AS "5" FROM dual',
+        'SELECT * FROM departments WHERE 1=0',
+        'WITH x AS (SELECT 1 AS a FROM dual) SELECT * FROM x',
+      ].map(query => ['queryReader', { connection, query }]),
+    ];
+    for (const reader of readers) {
+      for (const [functionName, props, extension] of FILE_WRITERS) {
+        const { error } = await compareFiles({ reader, writer: [functionName, props], options }, extension);
+        assert.equal(error, undefined);
+      }
+    }
+  });
+
+  test('JS is used for objects', async () => {
+    const reader = ['queryReader', { connection, query: 'SELECT 1 AS a, sys.odcinumberlist(1, 2) AS b FROM dual' }];
+    // the JS driver cannot read objects from streams and its error is not reported, so the file is empty
+    const { content } = await compareFiles({ reader, writer: ['jsonLinesWriter', {}], options }, 'jsonl');
+    assert.equal(content, '');
+  });
+
+  test('failed query is reported', async () => {
+    // the JS implementation creates an incomplete file without any error
+    const query = 'SELECT fail_after(level) AS x FROM dual CONNECT BY level < 1000';
+    const { error } = await runners.rust.run({
+      reader: ['queryReader', { connection, query }],
+      writer: ['jsonLinesWriter', { fileName: file('oracle-failed.jsonl') }],
+      options,
+    });
+    assert.match(error.message, /ORA-20001/);
+  });
+
+  test('import is done by JS', async () => {
+    const source = file('oracle-import.jsonl');
+    fs.writeFileSync(source, '{"ID":1,"NAME":"it\'s ě"}\n{"ID":2,"NAME":null}\n');
+    const rows = [];
+    for (const implementation of ['js', 'rust']) {
+      const pureName = `IMPORT_${implementation.toUpperCase()}`;
+      await user.run(`CREATE TABLE ${pureName} (id number, name varchar2(20))`);
+      const { error, sidecars } = await runners[implementation].run({
+        reader: ['jsonLinesReader', { fileName: source }],
+        writer: ['tableWriter', { connection, schemaName: name, pureName }],
+        options,
+      });
+      assert.equal(error, null);
+      assert.equal(sidecars, 0);
+      rows.push(await user.run(`SELECT * FROM ${pureName} ORDER BY id`));
+    }
+    assert.deepEqual(rows[1], rows[0]);
+    assert.equal(rows[0].length, 2);
+  });
+});
 
 test('copying of a table inside of one SQLite database', async () => {
   for (const mode of ['delete', 'wal']) {
