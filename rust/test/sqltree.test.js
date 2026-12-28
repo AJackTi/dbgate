@@ -5,7 +5,11 @@ const { spawnSync } = require('child_process');
 const { packageRequire, apiRequire } = require('./harness');
 const { column, value, from, sampleSelects } = require('./selects');
 
-const engines = { postgres: 'postgres@dbgate-plugin-postgres', mysql: 'mysql@dbgate-plugin-mysql' };
+const engines = {
+  postgres: 'postgres@dbgate-plugin-postgres',
+  mysql: 'mysql@dbgate-plugin-mysql',
+  sqlite: 'sqlite@dbgate-plugin-sqlite',
+};
 
 for (const [dialect, engine] of Object.entries(engines)) {
   test(`SQL generated from sqltree: ${dialect}`, () => compareSql(dialect, engine));
@@ -17,6 +21,7 @@ function compareSql(dialect, engine) {
   const id = column('id');
   const expressions = [
     { exprType: 'column', columnName: 'noSource' },
+    { exprType: 'column', columnName: 'a]`b[' },
     { exprType: 'column', columnName: 'x', source: { name: { schemaName: 's"', pureName: 't' } } },
     { exprType: 'placeholder' },
     ...[

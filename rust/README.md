@@ -1,13 +1,16 @@
 # Rust sidecar (prototype)
 
-Experimental replacement of the Node processes holding PostgreSQL, MySQL and MariaDB connections
+Experimental replacement of the Node processes holding PostgreSQL, MySQL, MariaDB and SQLite connections
 (`databaseConnectionProcess` and `sessionProcess` in `packages/api/src/proc`). The API server, frontend and all other database engines are unchanged.
 
 ## Usage
 
 ```sh
+yarn # only once, SQLite is compiled from sources in the better-sqlite3 package
 cd rust && cargo build --release
 ```
+
+A C compiler is needed. SQLite has the same version and options as in the JS driver, both are taken from the package.
 
 Then run the API with the path to the binary. Without this variable, only the Node processes are used.
 
@@ -22,7 +25,7 @@ controllers don't know the difference. Messages are the same as for the Node pro
 stdin/stdout. The Node part resolves everything not related to the open connection: decryption of passwords, SSH tunnels,
 splitting of scripts, creating SQL from edited data and finding source tables of result columns.
 
-Each database has its own module (`src/pg`, `src/mysql`) implementing the `Driver` trait from `src/db.rs`. Catalog queries
+Each database has its own module (`src/pg`, `src/mysql`, `src/sqlite`) implementing the `Driver` trait from `src/db.rs`. Catalog queries
 are included from the JS plugins during the build, so there is only one copy of them.
 
 Node processes are still used:
@@ -41,6 +44,9 @@ These are errors of the Node processes, which are not repeated:
 - MySQL: wrong password is reported as an error of the connection, the Node process exits without a message
 - MySQL: `CALL` of a procedure returning a result works outside of the SQL editor, the Node process crashes
 - MySQL: `sha256_password` user with an empty password can connect
+- SQLite: database with an invalid view (eg. of a dropped table) can be opened, the view only has no columns
+- SQLite: results loaded before reaching the limit of rows are kept
+- SQLite: failed reading of a query into a file is finished, the Node process never answers
 - error in `COMMIT` is reported when saving data
 
 Results of MySQL in character sets which cannot be decoded (eg. `dec8`, `macroman`) close the connection with an error.
@@ -48,7 +54,9 @@ This can happen only after `SET NAMES`, results are sent in `utf8mb4` by default
 
 ## Tests
 
-Tests need a running PostgreSQL server, `psql`, built TypeScript libraries, and a user which can create databases. They
+SQLite tests don't need any server: `node --test --test-force-exit test/sqlite.test.js test/sqltree.test.js`.
+
+Other tests need a running PostgreSQL server, `psql`, built TypeScript libraries, and a user which can create databases. They
 compare results of the sidecar with the Node processes.
 
 ```sh
@@ -61,4 +69,4 @@ MySQL and MariaDB are tested when `MYSQL_HOST` or `MARIADB_HOST` is set, togethe
 
 SSL is tested when it is enabled on the server, `TEST_SSL_CA_FILE` is the CA of a server certificate issued for `localhost`.
 With `API_BUNDLE=<absolute path>/packages/api/dist/bundle.js`, the Node processes are started from the production build. This should be
-always set for `node test/benchmark.js [postgres|mysql|mariadb]`, development sources start much slower.
+always set for `node test/benchmark.js [postgres|mysql|mariadb|sqlite]`, development sources start much slower.

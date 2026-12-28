@@ -108,7 +108,12 @@ impl Driver for PgDriver {
         res
     }
 
-    fn stream(&mut self, sql: &str, handler: &mut dyn ResultHandler) -> Result<(), DbError> {
+    fn stream(
+        &mut self,
+        sql: &str,
+        _statements: &[Value],
+        handler: &mut dyn ResultHandler,
+    ) -> Result<(), DbError> {
         let mut adapter = StreamAdapter {
             handler,
             type_names: &self.type_names,

@@ -191,6 +191,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "cc",
  "chrono",
  "encoding_rs",
  "fallible-iterator",

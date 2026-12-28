@@ -106,7 +106,12 @@ impl Driver for MysqlDriver {
         query_json(&mut self.client, sql, timeout)
     }
 
-    fn stream(&mut self, sql: &str, handler: &mut dyn ResultHandler) -> Result<(), DbError> {
+    fn stream(
+        &mut self,
+        sql: &str,
+        _statements: &[Value],
+        handler: &mut dyn ResultHandler,
+    ) -> Result<(), DbError> {
         let mut adapter = StreamAdapter {
             handler,
             writer: None,

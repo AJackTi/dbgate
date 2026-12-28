@@ -76,9 +76,7 @@ pub fn run(messages: Receiver<Value>) {
             let message = err.to_string();
             status.set(json!({ "name": "error", "message": message }));
             ipc::send(json!({ "msgtype": "error", "error": message }));
-            // the same delay as in JS, parent shows the status until this process exits
-            std::thread::sleep(Duration::from_secs(1));
-            std::process::exit(1);
+            exit_after_error()
         }
     };
     let version = connection.version().unwrap_or_else(|err| {
@@ -132,6 +130,12 @@ fn auto_refresh_interval(settings: &Value) -> Option<Duration> {
     Some(Duration::from_secs(seconds))
 }
 
+/// The same delay as in JS, parent shows the status until this process exits.
+fn exit_after_error() -> ! {
+    std::thread::sleep(Duration::from_secs(1));
+    std::process::exit(1);
+}
+
 /// Parent process handles exit as a closed connection.
 fn exit_if_broken<T>(res: &Result<T, DbError>) {
     if let Err(DbError::Connection(message)) = res {
@@ -161,9 +165,16 @@ impl DatabaseProcess {
         let res = self
             .connection
             .analyse(&self.database, &self.version, previous, &mut feedback);
-        exit_if_broken(&res);
-
-        let new_structure = res.ok().flatten();
+        let new_structure = res.unwrap_or_else(|err| {
+            let message = err.to_string();
+            ipc::log(
+                "error",
+                &format!("DBGM-00000 Error loading database structure: {message}"),
+            );
+            self.status
+                .set(json!({ "name": "error", "message": message }));
+            exit_after_error()
+        });
         let is_changed = new_structure.is_some();
         if let Some(structure) = new_structure {
             self.structure = structure;

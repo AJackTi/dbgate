@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
-const { psql, connection: postgresConnection, mysqlServers, childEnv, root } = require('./harness');
+const { psql, connection: postgresConnection, mysqlServers, sqlite, childEnv, root } = require('./harness');
 
 const database = `sidecar_api_test_${process.pid}`;
 
@@ -43,6 +43,28 @@ function mysqlDatabase({ name, connection, connectClient }) {
   };
 }
 
+const sqliteDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'dbgate-sqlite-'));
+const sqliteFile = path.join(sqliteDirectory, 'test.db');
+let sqliteClient;
+const sqliteDatabase = {
+  name: 'sqlite',
+  connection: sqlite.connection,
+  env: { FILE_db: sqliteFile },
+  // database created by the driver from the file name
+  databaseName: 'test.db',
+  sessionSql: `WITH RECURSIVE numbers AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM numbers WHERE x < 1000)
+    SELECT x FROM numbers`,
+  async create() {
+    sqliteClient = sqlite.openClient(sqliteFile);
+    sqliteClient.exec(fs.readFileSync(path.join(__dirname, 'schema-sqlite.sql'), 'utf-8'));
+  },
+  run: async sql => sqliteClient.exec(sql),
+  async drop() {
+    sqliteClient.close();
+    fs.rmSync(sqliteDirectory, { recursive: true });
+  },
+};
+
 async function retry(callback, isReady, timeout = 20000) {
   const started = Date.now();
   for (;;) {
@@ -66,7 +88,7 @@ const childProcesses = pid =>
     })
     .map(x => fs.readFileSync(`/proc/${x}/cmdline`, 'utf-8').split('\0').join(' '));
 
-async function runScenario({ connection, schemaName, sessionSql }, port, useSidecar) {
+async function runScenario({ connection, schemaName, sessionSql, databaseName, env: connectionEnv }, port, useSidecar) {
   const departments = { schemaName, pureName: 'departments' };
   const env = {
     ...childEnv,
@@ -75,10 +97,12 @@ async function runScenario({ connection, schemaName, sessionSql }, port, useSide
     PORT: String(port),
     CONNECTIONS: 'db',
     ENGINE_db: connection.engine,
-    SERVER_db: connection.server,
-    PORT_db: connection.port,
-    USER_db: connection.user,
-    PASSWORD_db: connection.password,
+    ...(connectionEnv ?? {
+      SERVER_db: connection.server,
+      PORT_db: connection.port,
+      USER_db: connection.user,
+      PASSWORD_db: connection.password,
+    }),
   };
   if (!useSidecar) delete env.DBGATE_RUST_SIDECAR;
   const server = spawn(process.execPath, [path.join(root, 'packages/api/src/index.js'), '--listen-api'], {
@@ -101,7 +125,7 @@ async function runScenario({ connection, schemaName, sessionSql }, port, useSide
       x => x.accessToken
     );
     headers = { ...headers, Authorization: `Bearer ${accessToken}` };
-    const db = { conid: 'db', database };
+    const db = { conid: 'db', database: databaseName ?? database };
 
     const structure = await retry(
       () => call('database-connections/structure', db),
@@ -167,7 +191,7 @@ async function runScenario({ connection, schemaName, sessionSql }, port, useSide
   }
 }
 
-[postgres, ...mysqlServers.map(mysqlDatabase)].forEach((server, index) => {
+[postgres, ...mysqlServers.map(mysqlDatabase), sqliteDatabase].forEach((server, index) => {
   test(`API server gives the same results with the sidecar: ${server.name}`, async () => {
     await server.create();
     try {
@@ -184,7 +208,7 @@ async function runScenario({ connection, schemaName, sessionSql }, port, useSide
       );
       const [saved] = js.results.saved[2].rows;
       assert.equal(saved.name, 'Ops;2');
-      assert.equal(saved.budget.$decimal ?? saved.budget, '20.00');
+      assert.equal(Number(saved.budget.$decimal ?? saved.budget), 20);
       assert.equal(rust.processesAfterSave.length, 1, 'JS process is not needed for saving');
       const sidecars = rust.processes.filter(x => x.startsWith(process.env.DBGATE_RUST_SIDECAR));
       assert.equal(sidecars.length, 2, `Processes: ${rust.processes.join('\n')}`);

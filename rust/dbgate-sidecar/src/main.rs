@@ -10,6 +10,7 @@ mod net;
 mod pg;
 mod rows;
 mod session;
+mod sqlite;
 mod sqltree;
 mod structure;
 mod tls;
@@ -41,6 +42,7 @@ fn main() {
         "dumpSqlSelect" => {
             return dump_sql_selects(match std::env::args().nth(2).as_deref() {
                 Some("mysql") => sqltree::Dialect::Mysql,
+                Some("sqlite") => sqltree::Dialect::Sqlite,
                 _ => sqltree::Dialect::Postgres,
             })
         }

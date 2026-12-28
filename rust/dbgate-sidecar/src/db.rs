@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use crate::ipc;
 use crate::sqltree::Dialect;
 use crate::tls::TlsOptions;
-use crate::{mysql, pg};
+use crate::{mysql, pg, sqlite};
 
 /// Error or notice sent by the server.
 #[derive(Debug, Clone, Default)]
@@ -97,6 +97,13 @@ pub struct JsonResult {
     pub columns: Value,
 }
 
+/// Statements of a transaction around a script
+pub struct TransactionSql {
+    pub begin: &'static str,
+    pub commit: &'static str,
+    pub rollback: &'static [&'static str],
+}
+
 pub type Feedback<'a> = &'a mut dyn FnMut(Value);
 
 /// Opened database connection.
@@ -105,6 +112,17 @@ pub trait Driver {
     fn dialect(&self) -> Dialect;
     fn isolation_levels(&self) -> &'static [&'static str];
     fn begin_transaction_sql(&self) -> &'static str;
+    fn transaction_sql(&self) -> TransactionSql {
+        TransactionSql {
+            begin: self.begin_transaction_sql(),
+            commit: "COMMIT",
+            rollback: &["ROLLBACK"],
+        }
+    }
+    /// Scripts are always run in a transaction, even if it was not requested.
+    fn runs_scripts_in_transaction(&self) -> bool {
+        false
+    }
     /// Sets level which was already checked.
     fn isolation_level_sql(&self, level: &str) -> String;
 
@@ -113,8 +131,13 @@ pub trait Driver {
     /// Runs SQL and ignores its results.
     fn execute(&mut self, sql: &str) -> Result<(), DbError>;
     fn query(&mut self, sql: &str, timeout_ms: Option<i64>) -> Result<JsonResult, DbError>;
-    /// Query from the SQL editor.
-    fn stream(&mut self, sql: &str, handler: &mut dyn ResultHandler) -> Result<(), DbError>;
+    /// Query from the SQL editor. When the driver runs more statements at once, they are split in `statements`.
+    fn stream(
+        &mut self,
+        sql: &str,
+        statements: &[Value],
+        handler: &mut dyn ResultHandler,
+    ) -> Result<(), DbError>;
     /// Query read into a file, only its first result is used.
     fn read(&mut self, sql: &str, handler: &mut dyn ResultHandler) -> Result<(), DbError>;
     fn reports_reader_errors(&self) -> bool {
@@ -156,19 +179,23 @@ impl dyn Driver {
         statements: &[Value],
         use_transaction: bool,
     ) -> Result<(), DbError> {
+        let use_transaction = use_transaction || self.runs_scripts_in_transaction();
+        let transaction = self.transaction_sql();
         if use_transaction {
-            self.execute(self.begin_transaction_sql())?;
+            self.execute(transaction.begin)?;
         }
         for statement in statements.iter().filter_map(Value::as_str) {
             if let Err(err) = self.execute(statement) {
                 if use_transaction {
-                    let _ = self.execute("ROLLBACK");
+                    for sql in transaction.rollback {
+                        let _ = self.execute(sql);
+                    }
                 }
                 return Err(err);
             }
         }
         if use_transaction {
-            self.execute("COMMIT")?;
+            self.execute(transaction.commit)?;
         }
         Ok(())
     }
@@ -222,11 +249,13 @@ pub fn open(connection: &Value) -> Result<Box<dyn Driver>, ConnectFailure> {
             connection,
             mysql::driver::MARIADB_ENGINE,
         )?),
+        sqlite::driver::ENGINE => Box::new(sqlite::driver::SqliteDriver::open(connection)?),
         other => {
             return Err(ConnectFailure::Unsupported(format!("engine {other}")));
         }
     };
-    if let Some(level) = text(&connection["defaultIsolationLevel"]) {
+    let default_level = text(&connection["defaultIsolationLevel"]);
+    if let Some(level) = default_level.filter(|_| !driver.isolation_levels().is_empty()) {
         driver.set_isolation_level(&level)?;
     }
     ipc::send(json!({ "msgtype": "sidecarConnected" }));

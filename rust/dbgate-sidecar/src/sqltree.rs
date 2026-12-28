@@ -9,19 +9,21 @@ use serde_json::Value;
 pub enum Dialect {
     Postgres,
     Mysql,
+    Sqlite,
 }
 
 impl Dialect {
     pub fn quote_identifier(self, name: &str) -> String {
         match self {
             Dialect::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
-            Dialect::Mysql => format!("`{}`", name.replace('`', "``")),
+            Dialect::Sqlite if !name.contains(']') => format!("[{name}]"),
+            Dialect::Mysql | Dialect::Sqlite => format!("`{}`", name.replace('`', "``")),
         }
     }
 
     pub fn quote_string(self, value: &str) -> String {
         match self {
-            Dialect::Postgres => format!("'{}'", value.replace('\'', "''")),
+            Dialect::Postgres | Dialect::Sqlite => format!("'{}'", value.replace('\'', "''")),
             Dialect::Mysql => {
                 format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
             }
@@ -123,6 +125,7 @@ impl Dumper {
         self.put(&match self.dialect {
             Dialect::Postgres => format!("e'\\\\x{hex}'"),
             Dialect::Mysql => format!("unhex('{hex}')"),
+            Dialect::Sqlite => format!("x'{hex}'"),
         });
     }
 
@@ -151,8 +154,8 @@ impl Dumper {
             Value::Bool(x) => self.put(match (self.dialect, x) {
                 (Dialect::Postgres, true) => "true",
                 (Dialect::Postgres, false) => "false",
-                (Dialect::Mysql, true) => "1",
-                (Dialect::Mysql, false) => "0",
+                (_, true) => "1",
+                (_, false) => "0",
             }),
             Value::String(x) => self.put_string(x),
             Value::Number(_) => self.put(&js_to_string(value)),
@@ -376,8 +379,10 @@ impl Dumper {
 
     fn transform(&mut self, transform: &Value, expr: &Value) -> DumpResult {
         let transform = transform.as_str().unwrap_or_default();
-        if self.dialect == Dialect::Mysql {
-            return self.transform_mysql(transform, expr);
+        match self.dialect {
+            Dialect::Postgres => {}
+            Dialect::Mysql => return self.transform_mysql(transform, expr),
+            Dialect::Sqlite => return self.transform_sqlite(transform, expr),
         }
         let (before, after) = match transform {
             "GROUP:YEAR" | "YEAR" => ("EXTRACT(YEAR FROM ".to_string(), ")"),
@@ -426,6 +431,36 @@ impl Dumper {
         Ok(())
     }
 
+    fn transform_sqlite(&mut self, transform: &str, expr: &Value) -> DumpResult {
+        let (format, modifiers) = match transform {
+            "TRUNC:YEAR" => ("%Y-01-01 00:00:00", ""),
+            "TRUNC:MONTH" => ("%Y-%m-01 00:00:00", ""),
+            "TRUNC:DAY" => ("%Y-%m-%d 00:00:00", ""),
+            "TRUNC:HOUR" => ("%Y-%m-%d %H:00:00", ""),
+            "TRUNC:MINUTE" => ("%Y-%m-%d %H:%M:00", ""),
+            "TRUNC:WEEK" => ("%Y-%m-%d 00:00:00", ", 'weekday 0', '-6 days'"),
+            _ => return self.expression(expr),
+        };
+        self.put(&format!("STRFTIME('{format}', "));
+        // dates can be stored also as Unix time in milliseconds or seconds
+        for (keyword, minimum, divisor) in [
+            ("CASE WHEN", "100000000000", " / 1000"),
+            ("WHEN", "100000000", ""),
+        ] {
+            self.put(&format!("{keyword} TYPEOF("));
+            self.expression(expr)?;
+            self.put(") IN ('integer', 'real') AND ");
+            self.expression(expr)?;
+            self.put(&format!(" > {minimum} THEN DATETIME("));
+            self.expression(expr)?;
+            self.put(&format!("{divisor}, 'unixepoch') "));
+        }
+        self.put("ELSE ");
+        self.expression(expr)?;
+        self.put(&format!(" END{modifiers})"));
+        Ok(())
+    }
+
     fn condition(&mut self, condition: &Value) -> DumpResult {
         let expr = &condition["expr"];
         match condition["conditionType"].as_str().unwrap_or_default() {
@@ -465,7 +500,7 @@ impl Dumper {
                 self.expression(&condition["left"])?;
                 self.put(match self.dialect {
                     Dialect::Postgres => " ILIKE ",
-                    Dialect::Mysql => " LIKE ",
+                    Dialect::Mysql | Dialect::Sqlite => " LIKE ",
                 });
                 self.expression(&condition["right"])?;
             }

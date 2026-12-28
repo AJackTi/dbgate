@@ -1,7 +1,8 @@
-// Compares JS processes with the Rust sidecar, see rust/README.md. Usage: node benchmark.js [postgres|mysql|mariadb]
+// Compares JS processes with the Rust sidecar, see rust/README.md. Usage: node benchmark.js [postgres|mysql|mariadb|sqlite]
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const { TestProcess, psql, connection: postgresConnection, mysqlServers } = require('./harness');
+const { TestProcess, psql, connection: postgresConnection, mysqlServers, sqlite } = require('./harness');
 
 const database = `sidecar_bench_${process.pid}`;
 const RUNS = Number(process.env.RUNS || 5);
@@ -10,8 +11,13 @@ const QUERY_ROWS = 50000;
 
 const engineName = process.argv[2] || 'postgres';
 const mysqlServer = mysqlServers.find(x => x.name == engineName);
-if (engineName != 'postgres' && !mysqlServer) throw new Error(`Server ${engineName} is not configured`);
-const connection = mysqlServer?.connection ?? postgresConnection;
+if (!['postgres', 'sqlite'].includes(engineName) && !mysqlServer)
+  throw new Error(`Server ${engineName} is not configured`);
+const sqliteFile = path.join(os.tmpdir(), `${database}.db`);
+const connection =
+  engineName == 'sqlite'
+    ? { ...sqlite.connection, databaseFile: sqliteFile }
+    : (mysqlServer?.connection ?? postgresConnection);
 
 async function createPostgresDatabase() {
   psql('postgres', ['-c', `CREATE DATABASE ${database}`]);
@@ -52,6 +58,23 @@ async function createMysqlDatabase() {
     await client.query(`DROP DATABASE ${database}`);
     await client.end();
   };
+}
+
+async function createSqliteDatabase() {
+  const client = sqlite.openClient(sqliteFile);
+  client.exec(
+    `CREATE TABLE bench AS
+       WITH RECURSIVE numbers AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM numbers WHERE x < ${SESSION_ROWS})
+       SELECT x AS id, 'name ' || x AS name, hex(x * 1234567890123) AS hash, x * 1.25 AS price, x * 1000 AS big,
+         x % 3 = 0 AS flag, datetime('2024-01-01', x || ' minutes') AS created,
+         CASE WHEN x % 5 = 0 THEN NULL ELSE x / 7.0 END AS ratio
+       FROM numbers`
+  );
+  for (let i = 1; i <= 200; i++) {
+    client.exec(`CREATE TABLE t_${i} (id integer PRIMARY KEY, a int, b varchar(20), c timestamp, d numeric(10,2))`);
+  }
+  client.close();
+  return async () => fs.unlinkSync(sqliteFile);
 }
 
 const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
@@ -128,7 +151,11 @@ async function runSession(implementation) {
 }
 
 async function main() {
-  const dropDatabase = await (mysqlServer ? createMysqlDatabase() : createPostgresDatabase());
+  const dropDatabase = await (engineName == 'sqlite'
+    ? createSqliteDatabase()
+    : mysqlServer
+      ? createMysqlDatabase()
+      : createPostgresDatabase());
   try {
     const results = { js: [], rust: [] };
     for (let run = 0; run < RUNS; run++) {

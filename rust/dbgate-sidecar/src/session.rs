@@ -99,6 +99,10 @@ impl Session<'_> {
             "setIsolationLevel" => {
                 let level = message["level"].as_str().unwrap_or_default();
                 let levels = connection.isolation_levels();
+                if levels.is_empty() {
+                    ipc::send(json!({ "msgtype": "done", "skipFinishedMessage": true }));
+                    return Ok(());
+                }
                 if !levels.contains(&level) {
                     send_error(&format!(
                         "Isolation level \"{level}\" is not supported by this driver. Supported levels: {}",
@@ -152,6 +156,7 @@ impl Session<'_> {
         let mut result_index = 0;
         for item in message["sqlItems"].as_array().into_iter().flatten() {
             let sql = item["text"].as_str().unwrap_or_default();
+            let statements = item["statements"].as_array().map_or(&[][..], Vec::as_slice);
             let mut handler = StreamHandler {
                 sql,
                 engine: connection.engine(),
@@ -163,7 +168,7 @@ impl Session<'_> {
                 line: vec![],
                 error: None,
             };
-            let res = connection.stream(sql, &mut handler);
+            let res = connection.stream(sql, statements, &mut handler);
             handler.close_recordset();
             if let Err(err) = &res {
                 let line = connection

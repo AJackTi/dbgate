@@ -63,6 +63,12 @@ const mysqlServers = ['mysql', 'mariadb']
   })
   .filter(x => x.connection.server);
 
+/** Uses the same library as the JS driver */
+const sqlite = {
+  connection: { engine: 'sqlite@dbgate-plugin-sqlite' },
+  openClient: file => new (require('better-sqlite3'))(file),
+};
+
 // API fails when it finds an unknown variable *_FILE, which are common in CI
 const childEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.endsWith('_FILE')));
 
@@ -207,6 +213,7 @@ module.exports = {
   compare,
   normalizeSessionMessages,
   mysqlServers,
+  sqlite,
   connection,
   childEnv,
   root,

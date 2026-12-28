@@ -33,7 +33,12 @@ const NATIVE_DATABASE_MESSAGES = [
 ];
 
 const POSTGRES_ENGINE = 'postgres@dbgate-plugin-postgres';
-const SUPPORTED_ENGINES = [POSTGRES_ENGINE, 'mysql@dbgate-plugin-mysql', 'mariadb@dbgate-plugin-mysql'];
+const SUPPORTED_ENGINES = [
+  POSTGRES_ENGINE,
+  'mysql@dbgate-plugin-mysql',
+  'mariadb@dbgate-plugin-mysql',
+  'sqlite@dbgate-plugin-sqlite',
+];
 
 // Messages describing state of the connection. When JS process is only a helper, these are sent from Rust.
 const CONNECTION_STATE_MESSAGES = ['status', 'structure', 'structureTime', 'version', 'ping'];
@@ -69,6 +74,7 @@ async function resolveConnection(connection, driver) {
     'user',
     'password',
     'database',
+    'databaseFile',
     'isReadOnly',
     'useSeparateSchemas',
     'defaultIsolationLevel',
@@ -259,14 +265,17 @@ class RustSidecarProcess extends EventEmitter {
         };
       case 'executeQuery': {
         this.structure = message.dbinfo;
-        const sqlItems = splitQuery(message.sql, {
-          ...this.driver.getQuerySplitterOptions('stream'),
-          returnRichInfo: true,
-        });
+        const streamOptions = this.driver.getQuerySplitterOptions('stream');
+        /** @type {any[]} */
+        const sqlItems = splitQuery(message.sql, { ...streamOptions, returnRichInfo: true });
         return {
           ..._.pick(message, ['msgtype', 'autoCommit', 'limitRows']),
-          // @ts-ignore
-          sqlItems: sqlItems.map(item => ({ text: item.text, startLine: (item.trimStart || item.start)?.line })),
+          sqlItems: sqlItems.map(item => ({
+            text: item.text,
+            startLine: (item.trimStart || item.start)?.line,
+            // the driver splits the query itself
+            statements: streamOptions.noSplit ? this.splitScript(item.text) : undefined,
+          })),
         };
       }
       default:

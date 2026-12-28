@@ -99,7 +99,7 @@ pub fn find_modifications(
     res.extend(
         originals
             .keys()
-            .filter(|x| !existing_ids.contains(**x))
+            .filter(|x| !existing_ids.contains(*x))
             .map(|x| Modification {
                 field,
                 action: "remove",
@@ -120,20 +120,17 @@ pub fn merge_result(
             Value::Array(items) => items,
             _ => vec![],
         };
+        let new_ids: Vec<String> = new_items.iter().filter_map(object_id).collect();
         let replaced: HashSet<&str> = modifications
             .iter()
             .filter(|x| x.field == field && x.action == "remove")
             .map(|x| x.object_id.as_str())
-            .chain(new_items.iter().filter_map(|x| x["objectId"].as_str()))
+            .chain(new_ids.iter().map(String::as_str))
             .collect();
         let originals = objects_by_id(structure, field);
         let kept = objects(structure, field)
             .iter()
-            .filter(|x| {
-                !x["objectId"]
-                    .as_str()
-                    .is_some_and(|id| replaced.contains(id))
-            })
+            .filter(|x| !object_id(x).is_some_and(|id| replaced.contains(id.as_str())))
             .cloned();
 
         let mut items: Vec<Value> = kept.chain(new_items.iter().cloned()).collect();
@@ -141,7 +138,7 @@ pub fn merge_result(
 
         // merge missing data from the old structure
         for item in &mut items {
-            let original = item["objectId"].as_str().and_then(|id| originals.get(id));
+            let original = object_id(item).and_then(|id| originals.get(&id));
             if let (Some(Value::Object(original)), Value::Object(item)) = (original, item) {
                 for (key, value) in original {
                     if !item.get(key).is_some_and(is_truthy) {
@@ -159,10 +156,19 @@ pub fn objects<'a>(structure: &'a Value, field: &str) -> &'a [Value] {
     structure[field].as_array().map_or(&[], Vec::as_slice)
 }
 
-fn objects_by_id<'a>(structure: &'a Value, field: &str) -> HashMap<&'a str, &'a Value> {
+/// ID is a number in some databases.
+fn object_id(item: &Value) -> Option<String> {
+    match &item["objectId"] {
+        Value::String(x) => Some(x.clone()),
+        Value::Number(x) => Some(x.to_string()),
+        _ => None,
+    }
+}
+
+fn objects_by_id<'a>(structure: &'a Value, field: &str) -> HashMap<String, &'a Value> {
     objects(structure, field)
         .iter()
-        .filter_map(|x| Some((x["objectId"].as_str()?, x)))
+        .filter_map(|x| Some((object_id(x)?, x)))
         .collect()
 }
 
