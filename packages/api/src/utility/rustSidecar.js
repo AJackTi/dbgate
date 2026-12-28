@@ -34,12 +34,14 @@ const NATIVE_DATABASE_MESSAGES = [
 
 const POSTGRES_ENGINE = 'postgres@dbgate-plugin-postgres';
 const MSSQL_ENGINE = 'mssql@dbgate-plugin-mssql';
+const ORACLE_ENGINE = 'oracle@dbgate-plugin-oracle';
 const SUPPORTED_ENGINES = [
   POSTGRES_ENGINE,
   'mysql@dbgate-plugin-mysql',
   'mariadb@dbgate-plugin-mysql',
   'sqlite@dbgate-plugin-sqlite',
   MSSQL_ENGINE,
+  ORACLE_ENGINE,
 ];
 
 // Messages describing state of the connection. When JS process is only a helper, these are sent from Rust.
@@ -61,6 +63,15 @@ function isSupportedConnection(processName, connection) {
       (connection.windowsDomain ||
         connection.server?.includes('\\') ||
         ['msentra', 'azureManagedIdentity', 'sspi', 'sql'].includes(connection.authType))
+    ) &&
+    // options read by the JS driver, only the thin mode is supported
+    !(
+      connection.engine == ORACLE_ENGINE &&
+      (connection.authType == 'thick' ||
+        connection.serviceNameType == 'sid' ||
+        process.env.ORA_EDITION ||
+        process.env.ORA_DEBUG_JDWP ||
+        process.env.ORA_SDTZ)
     ) &&
     // charts are computed from query results in the session process
     !(processName == 'sessionProcess' && isProApp())
@@ -88,7 +99,15 @@ async function resolveConnection(connection, driver, getSshTunnel) {
     'defaultIsolationLevel',
     'enableCleartextPlugin',
     'trustServerCertificate',
+    'serviceName',
   ]);
+  if (connection.engine == ORACLE_ENGINE) {
+    // values of dates depend on the time zone
+    resolved.timeZoneOffsets = [Date.UTC(2020, 0, 1), Date.UTC(2020, 6, 1), Date.now()].map(time => [
+      time,
+      -new Date(time).getTimezoneOffset(),
+    ]);
+  }
 
   if (connection.useSshTunnel) {
     const tunnel = await getSshTunnel(decrypted);
@@ -145,6 +164,8 @@ class RustSidecarProcess extends EventEmitter {
     // messages which cannot be translated without the structure
     this.waitingForStructure = [];
     this.queries = {};
+    // messages which could be repeated by the JS driver
+    this.queryMessages = {};
     this.sendQueue = Promise.resolve();
     // log records are received as messages, this stream is only a part of the interface
     this.stdout = new PassThrough();
@@ -225,6 +246,8 @@ class RustSidecarProcess extends EventEmitter {
       if (msgtype == 'ping' || msgtype == 'syncModel') this.jsHelper?.send(message);
     }
 
+    if (['queryData', 'sqlSelect', 'loadFieldValues'].includes(msgtype)) this.queryMessages[message.msgid] = message;
+
     const translated = await this.translateMessage(message);
     // could be replaced when waiting
     if (this.jsReplacement) return;
@@ -299,15 +322,24 @@ class RustSidecarProcess extends EventEmitter {
   }
 
   async handleSidecarMessage(message) {
+    // session can be replaced until its first query is processed
+    if (this.isSession && !message.msgtype.startsWith('sidecar')) this.unconfirmedMessages = null;
     switch (message.msgtype) {
       case 'sidecarLog':
         logger[message.level](message.message);
         return;
       case 'sidecarConnected':
-        this.unconfirmedMessages = null;
+        if (!this.isSession) this.unconfirmedMessages = null;
         return;
       case 'sidecarUnsupported':
         logger.info(`DBGM-00000 Using JS driver instead of Rust sidecar: ${message.reason}`);
+        if (message.msgid) {
+          const query = this.queryMessages[message.msgid];
+          delete this.queries[message.msgid];
+          delete this.queryMessages[message.msgid];
+          this.sendToJsHelper(query);
+          return;
+        }
         this.replaceWithJsProcess();
         return;
       case 'enrichColumns': {
@@ -321,6 +353,7 @@ class RustSidecarProcess extends EventEmitter {
       case 'response': {
         const sql = message.sidecarSql ?? this.queries[message.msgid];
         delete this.queries[message.msgid];
+        delete this.queryMessages[message.msgid];
         delete message.sidecarSql;
         if (message.columns) message.columns = await this.enrichColumns(sql, message.columns);
         break;

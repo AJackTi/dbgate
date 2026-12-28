@@ -11,12 +11,13 @@ pub enum Dialect {
     Mysql,
     Sqlite,
     Mssql,
+    Oracle,
 }
 
 impl Dialect {
     pub fn quote_identifier(self, name: &str) -> String {
         match self {
-            Dialect::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
+            Dialect::Postgres | Dialect::Oracle => format!("\"{}\"", name.replace('"', "\"\"")),
             Dialect::Sqlite if !name.contains(']') => format!("[{name}]"),
             Dialect::Mssql => format!("[{}]", name.replace(']', "]]")),
             Dialect::Mysql | Dialect::Sqlite => format!("`{}`", name.replace('`', "``")),
@@ -25,7 +26,9 @@ impl Dialect {
 
     pub fn quote_string(self, value: &str) -> String {
         match self {
-            Dialect::Postgres | Dialect::Sqlite => format!("'{}'", value.replace('\'', "''")),
+            Dialect::Postgres | Dialect::Sqlite | Dialect::Oracle => {
+                format!("'{}'", value.replace('\'', "''"))
+            }
             Dialect::Mssql => {
                 let prefix = if is_national(value) { "N" } else { "" };
                 format!("{prefix}'{}'", value.replace('\'', "''"))
@@ -72,6 +75,27 @@ pub fn js_to_string(value: &Value) -> String {
             .format(x.as_f64().unwrap_or_default())
             .to_string(),
         other => other.to_string(),
+    }
+}
+
+/// Text of a value in a JS template string
+fn template_text(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(js_array_item).collect();
+            items.join(",")
+        }
+        Value::Object(_) => "[object Object]".to_string(),
+        other => js_to_string(other),
+    }
+}
+
+fn js_array_item(value: &Value) -> String {
+    if value.is_null() {
+        String::new()
+    } else {
+        template_text(value)
     }
 }
 
@@ -138,6 +162,7 @@ impl Dumper {
             Dialect::Mysql => format!("unhex('{hex}')"),
             Dialect::Sqlite => format!("x'{hex}'"),
             Dialect::Mssql => format!("0x{hex}"),
+            Dialect::Oracle => format!("HEXTORAW('{hex}')"),
         });
     }
 
@@ -148,6 +173,18 @@ impl Dumper {
 
     /// Port of putValue(value, dataType)
     fn put_typed_value(&mut self, value: &Value, data_type: &Value) -> DumpResult {
+        if self.dialect == Dialect::Oracle {
+            let function = match data_type.as_str().map(str::to_lowercase).as_deref() {
+                Some("timestamp") => "TO_TIMESTAMP",
+                Some("date") => "TO_DATE",
+                _ => return self.put_value(value),
+            };
+            self.put(&format!(
+                "{function}('{}', 'YYYY-MM-DD\"T\"HH24:MI:SS')",
+                template_text(value)
+            ));
+            return Ok(());
+        }
         let is_date = data_type
             .as_str()
             .is_some_and(|x| x.to_lowercase().contains("date"));
@@ -217,7 +254,7 @@ impl Dumper {
         if is_truthy(&cmd["distinct"]) {
             self.put("DISTINCT ");
         }
-        let has_top = self.dialect == Dialect::Mssql;
+        let has_top = matches!(self.dialect, Dialect::Mssql | Dialect::Oracle);
         if has_top && is_truthy(&cmd["topRecords"]) {
             self.put(&format!("TOP {} ", js_to_string(&cmd["topRecords"])));
         }
@@ -275,7 +312,9 @@ impl Dumper {
             let limit = js_to_string(&cmd["range"]["limit"]);
             let offset = js_to_string(&cmd["range"]["offset"]);
             self.put(&match self.dialect {
-                Dialect::Mssql => format!("OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"),
+                Dialect::Mssql | Dialect::Oracle => {
+                    format!("OFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY")
+                }
                 _ => format!("LIMIT {limit} OFFSET {offset} "),
             });
         }
@@ -400,6 +439,7 @@ impl Dumper {
             Dialect::Mysql => return self.transform_mysql(transform, expr),
             Dialect::Sqlite => return self.transform_sqlite(transform, expr),
             Dialect::Mssql => return self.transform_mssql(transform, expr),
+            Dialect::Oracle => return self.transform_oracle(transform, expr),
         }
         let (before, after) = match transform {
             "GROUP:YEAR" | "YEAR" => ("EXTRACT(YEAR FROM ".to_string(), ")"),
@@ -493,6 +533,22 @@ impl Dumper {
             }
             self.put(part);
         }
+        Ok(())
+    }
+
+    fn transform_oracle(&mut self, transform: &str, expr: &Value) -> DumpResult {
+        let format = match transform {
+            "TRUNC:YEAR" => "YYYY",
+            "TRUNC:MONTH" => "MM",
+            "TRUNC:WEEK" => "IW",
+            "TRUNC:DAY" => "DD",
+            "TRUNC:HOUR" => "HH24",
+            "TRUNC:MINUTE" => "MI",
+            _ => return self.expression(expr),
+        };
+        self.put("TO_CHAR(TRUNC(");
+        self.expression(expr)?;
+        self.put(&format!(", '{format}'), 'YYYY-MM-DD HH24:MI:SS')"));
         Ok(())
     }
 

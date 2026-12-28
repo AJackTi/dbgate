@@ -10,6 +10,7 @@ const engines = {
   mysql: 'mysql@dbgate-plugin-mysql',
   sqlite: 'sqlite@dbgate-plugin-sqlite',
   mssql: 'mssql@dbgate-plugin-mssql',
+  oracle: 'oracle@dbgate-plugin-oracle',
 };
 
 for (const [dialect, engine] of Object.entries(engines)) {

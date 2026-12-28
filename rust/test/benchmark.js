@@ -1,23 +1,26 @@
-// Compares JS processes with the Rust sidecar, see rust/README.md. Usage: node benchmark.js [postgres|mysql|mariadb|sqlite]
+// Compares JS processes with the Rust sidecar, see rust/README.md. Usage: node benchmark.js [postgres|mysql|mariadb|sqlite|oracle]
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { TestProcess, psql, connection: postgresConnection, mysqlServers, sqlite } = require('./harness');
-
-const database = `sidecar_bench_${process.pid}`;
-const RUNS = Number(process.env.RUNS || 5);
-const SESSION_ROWS = 500000;
-const QUERY_ROWS = 50000;
+const { TestProcess, psql, connection: postgresConnection, mysqlServers, sqlite, oracle } = require('./harness');
 
 const engineName = process.argv[2] || 'postgres';
+const isOracle = engineName == 'oracle';
+// names in Oracle are in upper case
+const database = isOracle ? `SIDECAR_BENCH_${process.pid}` : `sidecar_bench_${process.pid}`;
+const RUNS = Number(process.env.RUNS || 5);
+const SESSION_ROWS = Number(process.env.SESSION_ROWS || 500000);
+const QUERY_ROWS = 50000;
+
 const mysqlServer = mysqlServers.find(x => x.name == engineName);
-if (!['postgres', 'sqlite'].includes(engineName) && !mysqlServer)
+if (!['postgres', 'sqlite'].includes(engineName) && !mysqlServer && !(isOracle && oracle))
   throw new Error(`Server ${engineName} is not configured`);
 const sqliteFile = path.join(os.tmpdir(), `${database}.db`);
-const connection =
+let connection =
   engineName == 'sqlite'
     ? { ...sqlite.connection, databaseFile: sqliteFile }
     : (mysqlServer?.connection ?? postgresConnection);
+const limitRows = count => (isOracle ? `FETCH FIRST ${count} ROWS ONLY` : `LIMIT ${count}`);
 
 async function createPostgresDatabase() {
   psql('postgres', ['-c', `CREATE DATABASE ${database}`]);
@@ -77,6 +80,24 @@ async function createSqliteDatabase() {
   return async () => fs.unlinkSync(sqliteFile);
 }
 
+async function createOracleDatabase() {
+  const user = await oracle.createUser(database);
+  connection = user.connection;
+  await user.run(
+    `CREATE TABLE bench AS SELECT x AS id, 'name ' || x AS name, rawtohex(standard_hash(x, 'MD5')) AS hash,
+       x * 1.25 AS price, x * 1000 AS big, mod(x, 3) AS flag, TIMESTAMP '2024-01-01 00:00:00' + x / 1440 AS created,
+       CASE WHEN mod(x, 5) = 0 THEN NULL ELSE x / 7 END AS ratio
+     FROM (SELECT (a.l - 1) * 1000 + b.l AS x FROM (SELECT level l FROM dual CONNECT BY level <= ${SESSION_ROWS / 1000}) a,
+       (SELECT level l FROM dual CONNECT BY level <= 1000) b)`
+  );
+  await user.run(
+    `BEGIN FOR i IN 1..200 LOOP
+       EXECUTE IMMEDIATE 'CREATE TABLE t_' || i || ' (id integer PRIMARY KEY, a int, b varchar2(20), c timestamp, d number(10,2))';
+     END LOOP; END;`
+  );
+  return () => user.drop();
+}
+
 const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
 
 /** Private memory: pages shared between Node processes are not included */
@@ -110,7 +131,7 @@ async function runDatabase(implementation) {
   const { pid } = process.subprocess;
   const idle = memory(pid).private;
   const query = await measure(() =>
-    process.request({ msgtype: 'queryData', sql: `SELECT * FROM bench LIMIT ${QUERY_ROWS}` })
+    process.request({ msgtype: 'queryData', sql: `SELECT * FROM bench ${limitRows(QUERY_ROWS)}` })
   );
   await process.close();
   return {
@@ -132,8 +153,8 @@ async function runSession(implementation) {
   const idle = memory(pid).private;
   const cpu = cpuSeconds(pid);
   const time = await measure(async () => {
-    session.send({ msgtype: 'executeQuery', sql: `SELECT * FROM bench LIMIT ${SESSION_ROWS}` });
-    const { rowCount } = await session.waitFor(x => x.msgtype == 'endrecordset' && x.rowCount > 1, 0, 120000);
+    session.send({ msgtype: 'executeQuery', sql: `SELECT * FROM bench ${limitRows(SESSION_ROWS)}` });
+    const { rowCount } = await session.waitFor(x => x.msgtype == 'endrecordset' && x.rowCount > 1, 0, 900000);
     if (rowCount != SESSION_ROWS) throw new Error(`Unexpected row count ${rowCount}`);
   });
   const result = {
@@ -155,7 +176,9 @@ async function main() {
     ? createSqliteDatabase()
     : mysqlServer
       ? createMysqlDatabase()
-      : createPostgresDatabase());
+      : isOracle
+        ? createOracleDatabase()
+        : createPostgresDatabase());
   try {
     const results = { js: [], rust: [] };
     for (let run = 0; run < RUNS; run++) {

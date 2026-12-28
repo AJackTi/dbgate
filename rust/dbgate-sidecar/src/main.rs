@@ -9,6 +9,7 @@ mod jsl;
 mod mssql;
 mod mysql;
 mod net;
+mod oracle;
 mod pg;
 mod rows;
 mod session;
@@ -48,6 +49,7 @@ fn main() {
                 Some("mysql") => sqltree::Dialect::Mysql,
                 Some("mssql") => sqltree::Dialect::Mssql,
                 Some("sqlite") => sqltree::Dialect::Sqlite,
+                Some("oracle") => sqltree::Dialect::Oracle,
                 _ => sqltree::Dialect::Postgres,
             })
         }
