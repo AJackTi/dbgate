@@ -478,6 +478,15 @@ pub fn unescape(token: &[u8]) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8_lossy(&res).into_owned())
 }
 
+/// Text of a value in files and text columns, arrays and objects are in JSON. Port of getObjectJson.
+pub fn value_text(token: &[u8]) -> Cow<'_, str> {
+    let token = token.strip_prefix(&[OBJECT_MARK]).unwrap_or(token);
+    match token[0] {
+        b'"' => unescape(token),
+        _ => String::from_utf8_lossy(token),
+    }
+}
+
 /// `${value}`
 pub fn template_text(token: Option<&[u8]>) -> String {
     let token = token.unwrap_or(UNDEFINED);

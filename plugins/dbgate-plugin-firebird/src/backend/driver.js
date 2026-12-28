@@ -144,7 +144,8 @@ const driver = {
         pass.write(row);
       },
       err => {
-        pass.end();
+        if (err) pass.destroy(err);
+        else pass.end();
       }
     );
 

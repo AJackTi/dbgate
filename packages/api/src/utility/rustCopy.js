@@ -332,10 +332,17 @@ async function runNativeCopy(input, output, { columns, reporter }) {
     if (DIALECTS[writer.driver.engine] == 'oracle') return false;
     const connection = await resolveCopyConnection(writer);
     if (!connection) return false;
-    sidecarWriter = writer.driver.createSidecarDocuments
-      ? { type: 'collection', connection, ..._.pick(writer, ['pureName', 'createStringId']) }
-      : { type: 'table', connection };
-    prepare = header => prepareTable(writer, header);
+    if (writer.driver.createSidecarDocuments) {
+      const prepares = !!(writer.dropIfExists || writer.truncate);
+      sidecarWriter = { type: 'collection', connection, prepares, ..._.pick(writer, ['pureName', 'createStringId']) };
+      prepare = async () => {
+        await writable.checkStructure();
+        return {};
+      };
+    } else {
+      sidecarWriter = { type: 'table', connection };
+      prepare = header => prepareTable(writer, header);
+    }
     // the stream is not used, errors are handled when preparing the table
     writable.on('error', () => {});
   } else {

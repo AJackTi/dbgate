@@ -1,8 +1,21 @@
-const { createBulkInsertStreamBase, getLogger, extractErrorLogData } = global.DBGATE_PACKAGES['dbgate-tools'];
+const { createBulkInsertStreamBase, getLogger, extractErrorLogData, getObjectJson } =
+  global.DBGATE_PACKAGES['dbgate-tools'];
 const tedious = require('tedious');
 const getConcreteType = require('./getConcreteType');
 const _ = require('lodash');
 const logger = getLogger('tediousBulkInsertStream');
+
+const { TYPES } = tedious;
+const STRING_TYPES = [TYPES.Char, TYPES.NChar, TYPES.VarChar, TYPES.NVarChar, TYPES.Text, TYPES.NText];
+
+function convertValue(value, isString) {
+  if (value == null) return null;
+  value = value.$bigint ?? value.$decimal ?? value;
+  if (isString) return getObjectJson(value) ?? value.toString();
+  if (value.$binary?.base64 != null) return Buffer.from(value.$binary.base64, 'base64');
+  if (value.type == 'Buffer' && Array.isArray(value.data)) return Buffer.from(value.data);
+  return value;
+}
 
 function runBulkInsertBatch(dbhan, tableName, writable, rows) {
   return new Promise((resolve, reject) => {
@@ -21,9 +34,9 @@ function runBulkInsertBatch(dbhan, tableName, writable, rows) {
 
       const type = tcol
         ? getConcreteType(tcol.driverNativeColumn.type, tcol.driverNativeColumn.dataLength)
-        : tedious.TYPES.NVarChar;
+        : TYPES.NVarChar;
 
-      if (type.type.toLowerCase().includes('char')) stringColumns.add(column);
+      if (STRING_TYPES.includes(type)) stringColumns.add(column);
 
       bulkLoad.addColumn(column, type, {
         nullable: tcol ? !tcol.notNull : true,
@@ -33,12 +46,7 @@ function runBulkInsertBatch(dbhan, tableName, writable, rows) {
       });
     }
 
-    const rowsMapped = rows.map(row =>
-      _.mapValues(row, (v, k) => {
-        if (stringColumns.has(k)) return v ? v.toString() : null;
-        return v;
-      })
-    );
+    const rowsMapped = rows.map(row => _.mapValues(row, (v, k) => convertValue(v, stringColumns.has(k))));
     // console.log('IMPORT ROWS', rowsMapped);
 
     dbhan.client.execBulkLoad(bulkLoad, rowsMapped);
@@ -57,6 +65,8 @@ function createTediousBulkInsertStream(driver, stream, dbhan, name, options) {
     : driver.dialect.quoteIdentifier(name.pureName);
 
   writable.send = async () => {
+    if (writable.buffer.length == 0) return;
+
     if (!writable.templateColumns) {
       const fullNameQuoted = name.schemaName
         ? `${driver.dialect.quoteIdentifier(name.schemaName)}.${driver.dialect.quoteIdentifier(name.pureName)}`
@@ -73,6 +83,7 @@ function createTediousBulkInsertStream(driver, stream, dbhan, name, options) {
 
     try {
       await runBulkInsertBatch(dbhan, fullName, writable, rows);
+      writable.rowsReporter.add(rows.length);
     } catch (err) {
       logger.error(extractErrorLogData(err), 'DBGM-00199 Error during bulk insert, insert stopped');
       // writable.emit('error', err);

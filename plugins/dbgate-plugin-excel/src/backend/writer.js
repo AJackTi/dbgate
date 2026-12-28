@@ -1,6 +1,7 @@
 const xlsx = require('xlsx');
 const stream = require('stream');
 const nativeSheets = require('./nativeSheets');
+const { getObjectJson } = global.DBGATE_PACKAGES['dbgate-tools'];
 
 const MAX_SHEET_NAME_LENGTH = 31;
 // Excel preserves only 15 significant digits; use 10^15-1 as the safe threshold.
@@ -31,6 +32,8 @@ function normalizeExcelValue(value) {
     if (value.$binary?.base64 !== undefined) {
       return value.$binary.base64;
     }
+    // arrays and objects would be understood as formulas and cells
+    return getObjectJson(value) ?? value;
   }
   return value;
 }

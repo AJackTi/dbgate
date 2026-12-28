@@ -526,14 +526,17 @@ const MSSQL_VALUES = {
   smallint: { valid: [...NUMBERS, '-32768'], invalid: ['32768'] },
   int: { valid: [...NUMBERS, '2147483647', -1.9, '1e3'], invalid: ['2147483648', '1,5', 2147483647.5] },
   bigint: {
-    valid: [...NUMBERS, '9223372036854775807', '-9223372036854775808', 9007199254740993],
-    invalid: ['9223372036854775808', 'long'.repeat(300), '1.5', 1.5, 1e21, 'x', { $bigint: '1' }],
+    valid: [...NUMBERS, '9223372036854775807', '-9223372036854775808', 9007199254740993, { $bigint: '1' }],
+    invalid: ['9223372036854775808', 'long'.repeat(300), '1.5', 1.5, 1e21, 'x', {}],
   },
   real: { valid: [...FLOATS.filter(x => typeof x != 'boolean'), 3.4e38], invalid: [true, 'x', '', 'Infinity'] },
-  float: { valid: [...FLOATS.filter(x => typeof x != 'boolean'), 1e300], invalid: [false, { $decimal: '1' }] },
+  float: { valid: [...FLOATS.filter(x => typeof x != 'boolean'), 1e300, { $decimal: '1' }], invalid: [false, {}] },
   money: { valid: ['1.005', '922337203685477.5', -1.5, 214748.36475], invalid: ['922337203685477.7', 'x', ''] },
   smallmoney: { valid: ['214748.3647', '-214748.3648', 1.005], invalid: ['214748.3648', 'x'] },
-  'decimal(38,10)': { valid: ['1234567890.0123456789', 1e27, -1.5, '12345678901234567890'], invalid: [1e30, 'x'] },
+  'decimal(38,10)': {
+    valid: ['1234567890.0123456789', 1e27, -1.5, { $decimal: '12345678901234567890' }],
+    invalid: [1e30, 'x'],
+  },
   'numeric(9,2)': { valid: ['1234567.89', 1.005, 2.675, -1.005], invalid: ['42949672.96', '10000000', '-'] },
   'decimal(28,28)': { valid: ['0.1', -0.5], invalid: ['x'], other: ['1'] },
   date: { valid: [...DATES, '0001-01-03', '9999-12-30'], invalid: ['x', '', '+010000-01-02T00:00:00Z', '20240102x'] },
@@ -567,15 +570,15 @@ const MSSQL_VALUES = {
     other: ['9999-12-31T23:30:00-05:00'],
   },
   'char(5)': { valid: ['', 'ab ', 'é😀', 1.5, 0, false, true, [7]], invalid: ['abcdef'] },
-  'varchar(20)': { valid: TEXTS, invalid: [0, 1.5, false, {}, 'x'.repeat(21)] },
-  'varchar(max)': { valid: [...TEXTS, 'long é'.repeat(9000)], invalid: [1] },
-  'nchar(5)': { valid: ['', 'é😀', 1.5, 0, {}.x, true], invalid: ['abcdef', {}] },
+  'varchar(20)': { valid: [...TEXTS, ...CONVERTED], invalid: ['x'.repeat(21)] },
+  'varchar(max)': { valid: [...TEXTS, ...CONVERTED, 'long é'.repeat(9000)], invalid: [] },
+  'nchar(5)': { valid: ['', 'é😀', 1.5, 0, {}.x, true, {}], invalid: ['abcdef'] },
   'nvarchar(20)': { valid: [...TEXTS, ...CONVERTED], invalid: ['x'.repeat(21)] },
   // sent as nvarchar(max), because tedious uses the length in bytes
   'nvarchar(3000)': { valid: [...TEXTS, ...CONVERTED, '😀'.repeat(1500)], invalid: ['x'.repeat(3001)] },
   'nvarchar(max)': { valid: [...TEXTS, ...CONVERTED, 'long š😀'.repeat(9000)], invalid: [] },
-  text: { valid: [...TEXTS, 'long é'.repeat(9000)], invalid: [1, false] },
-  ntext: { valid: [...TEXTS, 'long š😀'.repeat(9000)], invalid: [1, false] },
+  text: { valid: [...TEXTS, ...CONVERTED, 'long é'.repeat(9000)], invalid: [] },
+  ntext: { valid: [...TEXTS, ...CONVERTED, 'long š😀'.repeat(9000)], invalid: [] },
   uniqueidentifier: {
     valid: ['00112233-4455-6677-8899-AABBccddeeff'],
     invalid: ['', 1, '{00112233-4455-6677-8899-aabbccddeeff}', '00112233445566778899aabbccddeeff'],
@@ -682,14 +685,14 @@ function testMssql({ connection, tableReader, compareTables }) {
   });
 
   test('exported tables can be imported again', async () => {
-    // binary values are not supported by the JS implementation
+    // the target has the same types, but some of them cannot be loaded in bulk
     const names = (
       await mssqlClient.run(
         "SELECT TOP 0 * INTO all_types_names FROM all_types; SELECT name FROM sys.columns WHERE object_id = object_id('all_types')"
       )
     )
       .map(x => x.name)
-      .filter(x => !/c_(binary|varbin.*|image|xml|variant|geo|geom|hier|row)$/.test(x));
+      .filter(x => !/c_(xml|variant|geo|geom|hier|row)$/.test(x));
     const targetSql = table => `SELECT TOP 0 ${names.join(', ')} INTO ${table} FROM all_types`;
     const query = `SELECT ${names.join(', ')} FROM all_types`;
     const readers = [['queryReader', { connection, query }], tableReader('all_types')];
@@ -721,16 +724,15 @@ function testMssql({ connection, tableReader, compareTables }) {
         reader: ['queryReader', { connection, query: `SELECT c_int, ${column} AS value FROM all_types` }],
         writer: ['tableWriter', { connection, schemaName: 'dbo', pureName: target }],
       };
-      await mssqlClient.run(createSql);
-      const js = await runners.js.run(job);
-      assert.equal(js.error.message, 'Invalid buffer.');
-      const rust = await runners.rust.run(job);
-      assert.equal(rust.error, null);
-      const rows = await mssqlClient.run(`SELECT c_int, value FROM ${target} ORDER BY c_int`);
-      assert.deepEqual(rows, await mssqlClient.run(`SELECT c_int, ${column} AS value FROM all_types ORDER BY c_int`));
-      await mssqlClient.run(createSql);
-      const invalid = await runners.rust.run({ ...job, reader: jsonReader('binary', [{ c_int: 1, value: 'x' }]) });
-      assert.equal(invalid.error.message, 'Invalid buffer.');
+      const expected = await mssqlClient.run(`SELECT c_int, ${column} AS value FROM all_types ORDER BY c_int`);
+      for (const runner of Object.values(runners)) {
+        await mssqlClient.run(createSql);
+        assert.equal((await runner.run(job)).error, null);
+        assert.deepEqual(await mssqlClient.run(`SELECT c_int, value FROM ${target} ORDER BY c_int`), expected);
+        await mssqlClient.run(createSql);
+        const invalid = await runner.run({ ...job, reader: jsonReader('binary', [{ c_int: 1, value: 'x' }]) });
+        assert.equal(invalid.error.message, 'Invalid buffer.');
+      }
     }
     const long = [{ c_int: 1, value: { $binary: { base64: 'AAECAwQF' } } }];
     const writer = ['tableWriter', { connection, schemaName: 'dbo', pureName: 'binary_0' }];
@@ -772,7 +774,6 @@ function testMssql({ connection, tableReader, compareTables }) {
       await compareTables(job, { ...create, dropIfExists: true }, { create: existing });
       await compareTables(job, { ...create, truncate: true }, { create: existing });
     }
-    // the JS implementation fails with errors like "writable.columnNames is not iterable"
     await mssqlClient.run(existing('without_columns'));
     for (const reader of [
       jsonReader('empty', []),
@@ -780,7 +781,7 @@ function testMssql({ connection, tableReader, compareTables }) {
       ['queryReader', { connection, query: 'UPDATE departments SET name = name WHERE id = 0' }],
     ]) {
       const writer = ['tableWriter', { connection, schemaName: 'dbo', pureName: 'without_columns', ...create }];
-      assert.ok((await runners.js.run({ reader, writer })).error);
+      assert.equal((await runners.js.run({ reader, writer })).error, null);
       const { error, sidecars } = await runners.rust.run({ reader, writer });
       assert.equal(error, null);
       assert.equal(sidecars, 1);
@@ -963,12 +964,6 @@ for (const db of [...databases, ...(mssql ? [mssqlDatabase] : [])]) {
           content: clean(content),
           types: clean(types),
         };
-        // the JS implementation doesn't count rows written to SQL Server
-        if (db.name == 'mssql') {
-          const { counts } = results[name].messages;
-          if (name == 'rust') assert.equal(counts['job written'], writerProps.progressName && counts['job read']);
-          delete counts['job written'];
-        }
       }
       assert.deepEqual(results.rust, results.js);
       return results.js;
@@ -1026,8 +1021,6 @@ for (const db of [...databases, ...(mssql ? [mssqlDatabase] : [])]) {
         ],
       };
       await compareTables({ reader: ['csv.reader', { fileName: csvFile }], options: mapped }, create);
-      // columns are not known, the JS implementation fails for SQL Server
-      if (db.name == 'mssql') return;
       const empty = writeFile('empty.csv', '');
       const res = await compareTables({ reader: ['csv.reader', { fileName: empty }], options }, create);
       assert.equal(res.error, undefined);
@@ -1084,20 +1077,23 @@ for (const db of [...databases, ...(mssql ? [mssqlDatabase] : [])]) {
       const queries = ['SELECT * FROM missing_table'];
       // fails after some rows were already sent
       if (db.name == 'postgres') queries.push('SELECT id / (id - 4500) FROM numbers');
+      if (db.name == 'sqlite') queries.push('SELECT abs(-9223372036854775807 - (id = 4500)) FROM numbers');
       for (const query of queries) {
-        const { error, messages } = await runners.rust.run({
-          reader: ['queryReader', { connection, query }],
-          writer: ['jsonLinesWriter', { fileName: file(`${db.name}-failed.jsonl`) }],
-          options,
-        });
-        assert.match(error.message, /missing_table|division by zero/);
-        assert.deepEqual(summarizeMessages(messages).errors, [error.message]);
+        for (const runner of Object.values(runners)) {
+          const { error, messages } = await runner.run({
+            reader: ['queryReader', { connection, query }],
+            writer: ['jsonLinesWriter', { fileName: file(`${db.name}-failed.jsonl`) }],
+            options,
+          });
+          assert.match(error.message, /missing_table|division by zero|integer overflow/);
+          // the JS driver can fail before copying is started
+          const { errors } = summarizeMessages(messages);
+          if (errors.length > 0 || runner == runners.rust) assert.deepEqual(errors, [error.message]);
+        }
       }
     });
 
     test('failed connection', async () => {
-      // the JS driver of MySQL doesn't wait for the connection, so its error depends on timing
-      if (schemaName == null && db.name != 'sqlite') return;
       const props = {
         connection: { ...connection, port: '1', databaseFile: '/not/existing.db' },
         schemaName,
@@ -1144,20 +1140,21 @@ describe('Oracle', { skip: !oracle && 'ORACLE_HOST is not set' }, () => {
 
   test('JS is used for objects', async () => {
     const reader = ['queryReader', { connection, query: 'SELECT 1 AS a, sys.odcinumberlist(1, 2) AS b FROM dual' }];
-    // the JS driver cannot read objects from streams and its error is not reported, so the file is empty
-    const { content } = await compareFiles({ reader, writer: ['jsonLinesWriter', {}], options }, 'jsonl');
-    assert.equal(content, '');
+    // the JS driver cannot read objects from streams
+    const { error } = await compareFiles({ reader, writer: ['jsonLinesWriter', {}], options }, 'jsonl');
+    assert.ok(error);
   });
 
   test('failed query is reported', async () => {
-    // the JS implementation creates an incomplete file without any error
     const query = 'SELECT fail_after(level) AS x FROM dual CONNECT BY level < 1000';
-    const { error } = await runners.rust.run({
-      reader: ['queryReader', { connection, query }],
-      writer: ['jsonLinesWriter', { fileName: file('oracle-failed.jsonl') }],
-      options,
-    });
-    assert.match(error.message, /ORA-20001/);
+    for (const runner of Object.values(runners)) {
+      const { error } = await runner.run({
+        reader: ['queryReader', { connection, query }],
+        writer: ['jsonLinesWriter', { fileName: file('oracle-failed.jsonl') }],
+        options,
+      });
+      assert.match(error.message, /ORA-20001/);
+    }
   });
 
   test('import is done by JS', async () => {
@@ -1202,7 +1199,6 @@ describe('clickhouse', { skip: !clickhouse && 'CLICKHOUSE_HOST is not set' }, ()
   async function compareTables(job, writerProps, { create, sidecars = 1 } = {}) {
     lastTable += 1;
     const results = {};
-    let writtenRows;
     for (const name of ['js', 'rust']) {
       // positions in errors depend on the length of the name
       const usedName = `target_${name.slice(0, 2)}_${lastTable}`;
@@ -1211,14 +1207,9 @@ describe('clickhouse', { skip: !clickhouse && 'CLICKHOUSE_HOST is not set' }, ()
       const { error, messages, sidecars: used } = await runners[name].run({ ...job, writer });
       if (name == 'rust') assert.equal(used, sidecars);
       const clean = text => text?.replaceAll(usedName, 'target').replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, 'uuid');
-      const { counts, ...summary } = summarizeMessages(messages);
-      if (name == 'rust') writtenRows = counts['job written'];
-      // the JS driver doesn't count written rows
-      delete counts['job written'];
       results[name] = {
         error: clean(error?.message),
-        // failed insert crashes the script in the JS driver, so only the message is the same
-        messages: error ? null : JSON.parse(clean(JSON.stringify({ counts, ...summary }))),
+        messages: JSON.parse(clean(JSON.stringify(summarizeMessages(messages)))),
         content: await run(`SELECT * FROM ${usedName} ORDER BY ALL`).catch(err => clean(err.message)),
         types: await run(
           `SELECT name, type FROM system.columns WHERE database = currentDatabase() AND table = '${usedName}'`
@@ -1226,7 +1217,7 @@ describe('clickhouse', { skip: !clickhouse && 'CLICKHOUSE_HOST is not set' }, ()
       };
     }
     assert.deepEqual(results.rust, results.js);
-    return { ...results.js, writtenRows };
+    return { ...results.js, writtenRows: results.js.messages.counts['job written'] };
   }
 
   test('export of tables', async () => {
@@ -1258,23 +1249,26 @@ describe('clickhouse', { skip: !clickhouse && 'CLICKHOUSE_HOST is not set' }, ()
 
   test('numbers which are not exact in JS', async () => {
     const fileName = file('exact.csv');
-    const { error } = await runners.rust.run({
-      reader: tableReader('big_numbers'),
-      writer: ['csv.writer', { fileName }],
-      options,
-    });
-    assert.equal(error, null);
-    const lines = fs.readFileSync(fileName, 'utf-8').split('\n');
-    assert.equal(lines[1], '18446744073709550000,12345678901234567890.12');
-    const { error: copyError, sidecars } = await runners.rust.run({
-      reader: tableReader('big_numbers'),
-      writer: ['tableWriter', { connection, pureName: 'big "copy"', createIfNotExists: true }],
-      options,
-    });
-    assert.equal(copyError, null);
-    assert.equal(sidecars, 1);
-    assert.equal(await run('SELECT * FROM "big \\"copy\\"" EXCEPT SELECT * FROM big_numbers'), '');
-    assert.equal(await run('SELECT count() FROM "big \\"copy\\""'), '300\n');
+    for (const [name, runner] of Object.entries(runners)) {
+      const { error } = await runner.run({
+        reader: tableReader('big_numbers'),
+        writer: ['csv.writer', { fileName }],
+        options,
+      });
+      assert.equal(error, null);
+      const lines = fs.readFileSync(fileName, 'utf-8').split('\n');
+      assert.equal(lines[1], '18446744073709550000,12345678901234567890.12');
+      const { error: copyError, sidecars } = await runner.run({
+        reader: tableReader('big_numbers'),
+        writer: ['tableWriter', { connection, pureName: `big "${name}"`, createIfNotExists: true }],
+        options,
+      });
+      assert.equal(copyError, null);
+      assert.equal(sidecars, name == 'js' ? 0 : 1);
+      const copy = `"big \\"${name}\\""`;
+      assert.equal(await run(`SELECT * FROM ${copy} EXCEPT SELECT * FROM big_numbers`), '');
+      assert.equal(await run(`SELECT count() FROM ${copy}`), '300\n');
+    }
   });
 
   test('import into a new table', async () => {
@@ -1350,14 +1344,19 @@ describe('clickhouse', { skip: !clickhouse && 'CLICKHOUSE_HOST is not set' }, ()
       ['SELECT * FROM missing_table', /^Unknown table expression/],
       [query, /^Error: Value passed to 'throwIf' function/],
     ]) {
-      const { error, messages, sidecars } = await runners.rust.run({
-        reader: ['queryReader', { connection, query: sql }],
-        writer: ['jsonLinesWriter', { fileName: file('clickhouse-failed.jsonl') }],
-        options,
-      });
-      assert.equal(sidecars, 1);
-      assert.match(error.message, expected);
-      assert.deepEqual(summarizeMessages(messages).errors, [error.message]);
+      for (const runner of Object.values(runners)) {
+        const { error, messages } = await runner.run({
+          reader: ['queryReader', { connection, query: sql }],
+          writer: ['jsonLinesWriter', { fileName: file('clickhouse-failed.jsonl') }],
+          options,
+        });
+        assert.match(
+          `${runner == runners.js && error.message.startsWith('Value') ? 'Error: ' : ''}${error.message}`,
+          expected
+        );
+        const { errors } = summarizeMessages(messages);
+        if (errors.length > 0 || runner == runners.rust) assert.deepEqual(errors, [error.message]);
+      }
     }
   });
 });
@@ -1371,16 +1370,18 @@ test('copying of a table inside of one SQLite database', async () => {
       INSERT INTO source WITH RECURSIVE n AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM n WHERE x < 50000)
       SELECT x, 'some longer text of the row ' || x AS name FROM n`);
     const connection = { ...sqlite.connection, databaseFile };
-    const { error, sidecars } = await runners.rust.run({
-      reader: ['tableReader', { connection, pureName: 'source' }],
-      writer: ['tableWriter', { connection, pureName: 'target', createIfNotExists: true }],
-    });
-    assert.equal(error, null);
-    assert.equal(sidecars, 1);
-    const { count } = client
-      .prepare('SELECT count(*) AS count FROM source JOIN target ON target.name = source.name AND target.x = source.x')
-      .get();
-    assert.equal(count, 50000);
+    for (const name of ['js', 'rust']) {
+      const { error, sidecars } = await runners[name].run({
+        reader: ['tableReader', { connection, pureName: 'source' }],
+        writer: ['tableWriter', { connection, pureName: `target_${name}`, createIfNotExists: true }],
+      });
+      assert.equal(error, null);
+      assert.equal(sidecars, name == 'js' ? 0 : 1);
+      const { count } = client
+        .prepare(`SELECT count(*) AS count FROM source s JOIN target_${name} t ON t.name = s.name AND t.x = s.x`)
+        .get();
+      assert.equal(count, 50000);
+    }
     client.close();
   }
 });

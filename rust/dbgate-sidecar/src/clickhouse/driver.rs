@@ -97,9 +97,18 @@ impl Driver for ClickhouseDriver {
         self.client.command(sql)
     }
 
-    /// The JS driver passes the timeout to the client under a wrong name, so it has no effect. Users with the read-only
-    /// profile could not even set it.
-    fn query(&mut self, sql: &str, _timeout_ms: Option<i64>) -> Result<JsonResult, DbError> {
+    fn query(&mut self, sql: &str, timeout_ms: Option<i64>) -> Result<JsonResult, DbError> {
+        let limit = timeout_ms.filter(|x| *x > 0).map(|x| (x + 999) / 1000);
+        if limit.is_some() {
+            self.client.max_execution_time = limit;
+            let res = query(&mut self.client, sql);
+            self.client.max_execution_time = None;
+            // users with the read-only profile cannot change settings
+            let is_refused = matches!(&res, Err(DbError::Db(x)) if x.get("code") == Some("164"));
+            if !is_refused {
+                return res;
+            }
+        }
         query(&mut self.client, sql)
     }
 

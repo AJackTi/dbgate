@@ -82,6 +82,19 @@ fn exit_if_replaceable(res: &Result<(), DbError>, was_used: bool) {
     }
 }
 
+/// The client waits for the message `done` also after an error.
+fn finish_control_command(res: Result<(), DbError>, command: &str) -> Result<(), DbError> {
+    match res {
+        Ok(()) => ipc::send(json!({ "msgtype": "done", "controlCommand": command })),
+        Err(err @ DbError::Connection(_)) => return Err(err),
+        Err(err) => {
+            send_info(json!({ "message": err.to_string(), "severity": "error", "time": now() }));
+            ipc::send(json!({ "msgtype": "done", "skipFinishedMessage": true }));
+        }
+    }
+    Ok(())
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -103,14 +116,13 @@ impl Session<'_> {
             "executeReader" => self.execute_reader(message, was_used),
             "executeControlCommand" => {
                 let command = message["command"].as_str().unwrap_or_default();
-                connection.execute(match command {
+                let res = connection.execute(match command {
                     "commitTransaction" => "COMMIT",
                     "rollbackTransaction" => "ROLLBACK",
                     "beginTransaction" => connection.begin_transaction_sql(),
                     _ => "",
-                })?;
-                ipc::send(json!({ "msgtype": "done", "controlCommand": command }));
-                Ok(())
+                });
+                finish_control_command(res, command)
             }
             "setIsolationLevel" => {
                 let level = message["level"].as_str().unwrap_or_default();
@@ -127,9 +139,7 @@ impl Session<'_> {
                     ipc::send(json!({ "msgtype": "done", "skipFinishedMessage": true }));
                     return Ok(());
                 }
-                connection.set_isolation_level(level)?;
-                ipc::send(json!({ "msgtype": "done", "controlCommand": "setIsolationLevel" }));
-                Ok(())
+                finish_control_command(connection.set_isolation_level(level), "setIsolationLevel")
             }
             // saveQueryResultData, SQL was created by the parent process
             "runScript" => {
@@ -262,10 +272,7 @@ impl Session<'_> {
                 "error",
                 &format!("DBGM-00000 Error in session reader: {err}"),
             );
-            // the postgres driver only ends the file
-            if connection.reports_reader_errors() && handler.error.is_none() {
-                handler.error = Some(err.to_string());
-            }
+            handler.error.get_or_insert_with(|| err.to_string());
         }
         if let Some(error) = handler.error {
             send_info(json!({ "message": error, "severity": "error", "time": now() }));

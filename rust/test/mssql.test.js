@@ -320,6 +320,21 @@ function testServer() {
         await compare(async x => ({ names: await refresh(x), structure: await getStructure(x) }));
       }
       assert.deepEqual((await getStructure('rust')).triggers, []);
+      // nothing is loaded again without changes, also with commented columns and triggers
+      await run(`CREATE TABLE commented (id int, name varchar(10))
+GO
+CREATE TRIGGER t3 ON commented AFTER DELETE AS SET NOCOUNT ON
+GO
+EXEC sp_addextendedproperty 'MS_Description', 'table', 'SCHEMA', 'dbo', 'TABLE', 'commented'
+GO
+EXEC sp_addextendedproperty 'MS_Description', 'column', 'SCHEMA', 'dbo', 'TABLE', 'commented', 'COLUMN', 'name'`);
+      for (const x of implementations) {
+        await refresh(x);
+        assert.equal((await getStructure(x)).triggers.length, 1);
+        const from = processes[x].messages.length;
+        await refresh(x);
+        assert.ok(!processes[x].messages.slice(from).some(m => m.msgtype == 'structure'), x);
+      }
     });
 
     test('messages not implemented in Rust', async () => {
@@ -392,6 +407,28 @@ function testServer() {
         const message = await connectionError({ useSsl: true, trustServerCertificate: false, ...override });
         assert.match(message, /certificate|self.signed/i);
       }
+    });
+
+    test('read only connection', async () => {
+      const res = await compare(async x => {
+        const process = create(x, 'databaseConnectionProcess', { isReadOnly: true });
+        await process.connectDatabase(DATABASE_NAME);
+        const deletes = [{ pureName: 'departments', condition: { id: 1 } }];
+        const responses = [
+          await process.request({ msgtype: 'queryData', sql: 'DELETE FROM departments' }),
+          await process.request({ msgtype: 'runScript', sql: 'DELETE FROM departments' }),
+          await process.request({ msgtype: 'saveTableData', changeSet: { inserts: [], updates: [], deletes } }),
+        ];
+        await process.close();
+
+        const session = create(x, 'sessionProcess', { isReadOnly: true });
+        session.connectSession(DATABASE_NAME);
+        const messages = await session.execute({ msgtype: 'executeQuery', sql: 'DELETE FROM departments' });
+        await session.close();
+        return { responses, messages: normalizeSessionMessages(messages) };
+      });
+      for (const { errorMessage } of res.responses) assert.equal(errorMessage, 'Connection is read only');
+      assert.match(JSON.stringify(res.messages), /Connection is read-only/);
     });
 
     test('unsupported connection uses JS process', async () => {
@@ -468,12 +505,6 @@ function testServer() {
         await run('DROP TABLE IF EXISTS tr; CREATE TABLE tr (id int)');
         const execute = sql => executeWith(x, { msgtype: 'executeQuery', sql });
         const control = command => executeWith(x, { msgtype: 'executeControlCommand', command });
-        // execution is not finished after this error
-        const failedCommit = async () => {
-          const from = processes[x].messages.length;
-          processes[x].send({ msgtype: 'executeControlCommand', command: 'commitTransaction' });
-          return normalizeSessionMessages([await processes[x].waitFor(m => m.info, from)]);
-        };
         const level = 'SELECT transaction_isolation_level AS x FROM sys.dm_exec_sessions WHERE session_id = @@SPID';
         const results = [
           await control('beginTransaction'),
@@ -484,7 +515,7 @@ function testServer() {
           await execute('INSERT INTO tr VALUES (1); SELECT @@TRANCOUNT AS x'),
           await control('commitTransaction'),
           await execute('SELECT count(*) AS x FROM tr'),
-          await failedCommit(),
+          await control('commitTransaction'),
           await executeWith(x, { msgtype: 'setIsolationLevel', level: 'SERIALIZABLE' }),
           await execute(level),
           await executeWith(x, { msgtype: 'setIsolationLevel', level: 'WRONG' }),
@@ -526,13 +557,10 @@ function testServer() {
         return { results };
       });
       assert.equal(results[3].length, 4);
-      // JS process never finishes
-      const finished = await processes.rust.execute({
-        msgtype: 'executeReader',
-        jslid: 'nothing',
-        sql: 'DECLARE @x int',
-      });
-      assert.equal(finished.at(-1).msgtype, 'done');
+      for (const x of implementations) {
+        const message = { msgtype: 'executeReader', jslid: 'nothing', sql: 'DECLARE @x int' };
+        assert.equal((await processes[x].execute(message)).at(-1).msgtype, 'done');
+      }
     });
 
     test('rows are published before the query ends', async () => {

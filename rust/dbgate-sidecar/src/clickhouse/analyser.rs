@@ -126,7 +126,13 @@ impl Analyser<'_> {
         for field in ["tables", "views"] {
             let items = rows
                 .iter()
-                .filter(|x| (x["tableEngine"] == "View") == (field == "views"))
+                .filter(|x| match field {
+                    "views" => x["tableEngine"]
+                        .as_str()
+                        .is_some_and(|x| x.ends_with("View")),
+                    // materialized views are in both lists
+                    _ => x["tableEngine"] != "View",
+                })
                 .filter_map(|x| {
                     let hash = x["contentHash"].as_str().map(str::to_string);
                     Some((object_id(x)?, hash))

@@ -4,6 +4,9 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const net = require('net');
+const tls = require('tls');
+const { execFileSync } = require('child_process');
 const { TestProcess, readJsl, implementations, compare, normalizeSessionMessages, oracle } = require('./harness');
 const { sampleSelects } = require('./selects');
 
@@ -364,6 +367,90 @@ INSERT INTO editable (name, num) VALUES ('third', 3)`);
       await process.close();
       return process.jsForks;
     };
+
+    test('read only connection', async () => {
+      const res = await compare(async x => {
+        const process = create(x, 'databaseConnectionProcess', { isReadOnly: true });
+        await process.connectDatabase(DATABASE_NAME);
+        const deletes = [{ pureName: 'departments', condition: { id: 1 } }];
+        const responses = [
+          await process.request({ msgtype: 'queryData', sql: 'DELETE FROM departments' }),
+          await process.request({ msgtype: 'runScript', sql: 'DELETE FROM departments' }),
+          await process.request({ msgtype: 'saveTableData', changeSet: { inserts: [], updates: [], deletes } }),
+        ];
+        await process.close();
+
+        const session = create(x, 'sessionProcess', { isReadOnly: true });
+        session.connectSession(DATABASE_NAME);
+        const messages = await session.execute({ msgtype: 'executeQuery', sql: 'DELETE FROM departments' });
+        await session.close();
+        return { responses, messages: normalizeSessionMessages(messages) };
+      });
+      for (const { errorMessage } of res.responses) assert.equal(errorMessage, 'Connection is read only');
+      assert.match(JSON.stringify(res.messages), /Connection is read-only/);
+    });
+
+    test('encrypted connection', async () => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dbgate-oracle-'));
+      const file = name => path.join(directory, name);
+      const openssl = (...args) => execFileSync('openssl', args, { stdio: 'pipe' });
+      const key = ['-newkey', 'rsa:2048', '-nodes'];
+      openssl(
+        'req',
+        '-x509',
+        ...key,
+        '-days',
+        '2',
+        '-keyout',
+        file('ca.key'),
+        '-out',
+        file('ca.pem'),
+        '-subj',
+        '/CN=CA'
+      );
+      openssl('req', ...key, '-keyout', file('key.pem'), '-out', file('csr.pem'), '-subj', '/CN=test');
+      fs.writeFileSync(file('ext'), 'subjectAltName=DNS:localhost');
+      const signing = ['-CA', file('ca.pem'), '-CAkey', file('ca.key'), '-CAcreateserial', '-extfile', file('ext')];
+      openssl('x509', '-req', '-in', file('csr.pem'), ...signing, '-days', '2', '-out', file('cert.pem'));
+
+      const { server, port } = user.connection;
+      const options = { key: fs.readFileSync(file('key.pem')), cert: fs.readFileSync(file('cert.pem')) };
+      let connected = 0;
+      const proxy = tls.createServer(options, socket => {
+        connected += 1;
+        const target = net.connect(port, server);
+        socket.on('error', () => target.destroy());
+        target.on('error', () => socket.destroy());
+        socket.pipe(target).pipe(socket);
+      });
+      proxy.on('tlsClientError', () => {});
+      await new Promise(resolve => proxy.listen(0, resolve));
+
+      const connect = async override => {
+        const connection = { server: 'localhost', port: String(proxy.address().port), useSsl: true, ...override };
+        const process = create('rust', 'databaseConnectionProcess', connection);
+        process.connectDatabase(DATABASE_NAME).catch(() => {});
+        const { status, msgtype } = await process.waitFor(x => x.status?.name == 'error' || x.msgtype == 'version', 0);
+        assert.equal(process.jsForks, 1);
+        await process.close();
+        return msgtype == 'version' ? 'connected' : status.message;
+      };
+      try {
+        const sslCaFile = file('ca.pem');
+        assert.equal(await connect({ sslCaFile }), 'connected');
+        assert.equal(await connect({ sslCaFile, sslRejectUnauthorized: true }), 'connected');
+        const client = { sslCertFile: file('cert.pem'), sslKeyFile: file('key.pem') };
+        assert.equal(await connect({ sslCaFile, ...client }), 'connected');
+        assert.equal(connected, 3);
+        const address = { server: '127.0.0.1', sslCaFile };
+        assert.equal(await connect(address), 'connected');
+        assert.match(await connect({ ...address, sslRejectUnauthorized: true }), /invalid certificate/);
+        assert.match(await connect({}), /TLS handshake failure/);
+      } finally {
+        proxy.close();
+        fs.rmSync(directory, { recursive: true });
+      }
+    });
 
     test('unsupported connections use JS process', async () => {
       const { server, port, serviceName } = user.connection;

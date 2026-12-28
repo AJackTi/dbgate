@@ -1,6 +1,6 @@
 const fs = require('fs');
 const stream = require('stream');
-const { getLogger } = global.DBGATE_PACKAGES['dbgate-tools'];
+const { getLogger, getObjectJson } = global.DBGATE_PACKAGES['dbgate-tools'];
 
 const logger = getLogger('xmlWriter');
 
@@ -33,9 +33,13 @@ class StringifyStream extends stream.Transform {
   }
 
   elementValue(element, value) {
-    if (value?.$binary?.base64) {
+    if (typeof value?.$binary?.base64 == 'string') {
       const buffer = Buffer.from(value.$binary.base64, 'base64');
       value = '0x' + buffer.toString('hex').toUpperCase();
+    } else if (value?.$decimal != null || value?.$bigint != null) {
+      value = value.$decimal ?? value.$bigint;
+    } else {
+      value = getObjectJson(value) ?? value;
     }
     return `<${element}>${escapeXml(`${value}`)}</${element}>\n`;
   }

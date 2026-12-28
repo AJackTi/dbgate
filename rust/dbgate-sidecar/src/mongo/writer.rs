@@ -57,6 +57,8 @@ pub struct CollectionWriter<'a> {
     creates_string_id: bool,
     ids: ObjectIds,
     is_first: bool,
+    /// The collection has to be dropped or truncated before the first row
+    needs_prepare: bool,
     /// Documents, which were not inserted yet
     documents: Vec<u8>,
     ends: Vec<usize>,
@@ -75,11 +77,19 @@ impl<'a> CollectionWriter<'a> {
             creates_string_id: options["createStringId"] == json!(true),
             ids: ObjectIds::new(),
             is_first: true,
+            needs_prepare: options["prepares"] == json!(true),
             documents: vec![],
             ends: vec![],
             unconverted: vec![],
             is_inserting: false,
         })
+    }
+
+    fn prepare(&mut self) -> Result<(), CopyError> {
+        if std::mem::take(&mut self.needs_prepare) {
+            self.parent.prepare(&Value::Null)?;
+        }
+        Ok(())
     }
 
     /// Returns an error, if some row cannot be converted. Documents after it are removed.
@@ -198,6 +208,7 @@ impl Writer for CollectionWriter<'_> {
     }
 
     fn row(&mut self, row: &[u8]) -> Result<(), CopyError> {
+        self.prepare()?;
         if std::mem::take(&mut self.is_first) && is_stream_header(row) {
             return Ok(());
         }
@@ -231,6 +242,7 @@ impl Writer for CollectionWriter<'_> {
     }
 
     fn finish(&mut self) -> Result<(), CopyError> {
+        self.prepare()?;
         self.send()?;
         self.finish_insert()
     }

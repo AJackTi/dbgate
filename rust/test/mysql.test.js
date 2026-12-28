@@ -110,11 +110,14 @@ function testServer({ name: serverName, connection, connectClient }) {
     }
 
     test('queryData: procedure', async () => {
-      // not compared, JS process crashes
-      const { rows, columns } = await query('rust', "SET @y = '1'").then(() => query('rust', 'CALL do_it(1, @y, @z)'));
+      const { rows, columns } = await compare(async x => {
+        await query(x, "SET @y = '1'");
+        return await query(x, 'CALL do_it(1, @y, @z)');
+      });
       assert.deepEqual(rows, [{ first_col: rows[0].first_col, b: 'a' }]);
       assert.equal(columns.length, 2);
-      assert.deepEqual((await query('rust', 'SELECT @y AS y')).rows, [{ y: '1;' }]);
+      const { rows: variables } = await compare(x => query(x, 'SELECT @y AS y'));
+      assert.deepEqual(variables, [{ y: '1;' }]);
     });
 
     test('queryData: packets over 16 MB', async () => {
@@ -217,8 +220,6 @@ function testServer({ name: serverName, connection, connectClient }) {
             INSERT INTO editable (name, num) VALUES ('first', 1.5), ('second', NULL), ('third', 3)`);
           await refresh(x);
           const response = await callback(x);
-          // JS process doesn't wait for COMMIT
-          if (x == 'js') await delay(200);
           return { response, rows: await dump() };
         });
 
@@ -359,12 +360,18 @@ function testServer({ name: serverName, connection, connectClient }) {
     });
 
     test('wrong password', async () => {
-      // not compared, JS process crashes without any status
       const process = create('rust', 'databaseConnectionProcess', { password: 'wrong' });
       process.connectDatabase(DATABASE_NAME).catch(() => {});
       await process.exited;
       const { status } = process.messages.find(x => x.status?.name == 'error');
       assert.match(status.message, /Access denied for user/);
+
+      // this message is changed to the status in the parent process
+      const js = create('js', 'databaseConnectionProcess', { password: 'wrong' });
+      js.connectDatabase(DATABASE_NAME).catch(() => {});
+      const message = await js.waitFor(x => x.msgtype == 'error', 0);
+      assert.equal(message.error, status.message);
+      await js.close();
     });
 
     test('authentication', async t => {
@@ -377,7 +384,6 @@ function testServer({ name: serverName, connection, connectClient }) {
         for (const password of ['pass "é', '']) {
           for (const override of [{}, ...(useSsl ? [{ useSsl: true }] : [])]) {
             await t.test(`${plugin} ${password ? '' : 'empty password '}${JSON.stringify(override)}`, async () => {
-              const isJsBroken = plugin == 'sha256_password' && !password;
               const scenario = async x => {
                 // passwords are cached by the server, each connection needs a new user
                 const user = `sidecar_${process.pid}_${index++}`;
@@ -401,9 +407,7 @@ function testServer({ name: serverName, connection, connectClient }) {
                   await run(`DROP USER ${user}`);
                 }
               };
-              // mysql2 crashes with an empty password
-              if (!isJsBroken) await compare(scenario);
-              else assert.equal((await scenario('rust'))[1].rows[0].u, 'sidecar');
+              assert.equal((await compare(scenario))[1].rows[0].u, 'sidecar');
             });
           }
         }
@@ -595,9 +599,10 @@ function testServer({ name: serverName, connection, connectClient }) {
         const failed = await executeWith(x, { msgtype: 'executeReader', jslid: 'failed', sql: 'SELEC' });
         return { results, failed };
       });
-      // JS process never finishes
-      const finished = await processes.rust.execute({ msgtype: 'executeReader', jslid: 'nothing', sql: 'DO 1' });
-      assert.equal(finished.at(-1).msgtype, 'done');
+      for (const x of implementations) {
+        const finished = await processes[x].execute({ msgtype: 'executeReader', jslid: 'nothing', sql: 'DO 1' });
+        assert.equal(finished.at(-1).msgtype, 'done');
+      }
     });
 
     test('rows are published before the query ends', async () => {

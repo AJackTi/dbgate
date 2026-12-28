@@ -71,7 +71,16 @@ impl<'a> Analyser<'a> {
             let items = objects
                 .iter()
                 .filter(|x| x["type"].as_str().and_then(object_type_to_field) == Some(field))
-                .filter_map(|x| Some((object_id(x)?, comments.content_hash(field, x))));
+                .filter_map(|x| {
+                    let id = object_id(x)?;
+                    // the same ID as from run_analysis
+                    let id = if field == "triggers" {
+                        format!("triggers:{id}")
+                    } else {
+                        id
+                    };
+                    Some((id, comments.content_hash(field, x)))
+                });
             find_modifications(&mut modifications, structure, field, items);
         }
         if modifications.is_empty() {
@@ -125,14 +134,12 @@ impl<'a> Analyser<'a> {
     }
 
     fn run_analysis(&mut self) -> Result<Value, DbError> {
-        const CODE: [&str; 4] = ["views", "procedures", "functions", "triggers"];
+        const CODE: [&str; 3] = ["views", "procedures", "functions"];
         self.message("DBGM-00205 Loading tables");
         let tables = self.load(sql_template!("tables"), &["tables"])?;
         self.message("DBGM-00206 Loading columns");
         let columns = self.load(sql_template!("columns"), &["tables"])?;
         let base_columns = self.load(sql_template!("baseColumns"), &["tables"])?;
-        // ID of the column is lost in getColumnInfo
-        let base_columns: Vec<Value> = base_columns.iter().map(column_info).collect();
         self.message("DBGM-00207 Loading primary keys");
         let primary_keys = self.load(sql_template!("primaryKeys"), &["tables"])?;
         self.message("DBGM-00208 Loading foreign keys");
@@ -384,11 +391,9 @@ impl ColumnComments<'_> {
             .iter()
             .filter(|x| is_truthy(&x["columnComment"]))
             .map(|x| {
-                let id = match x.get("columnId") {
-                    Some(id) => js_to_string(id),
-                    None => "undefined".to_string(),
-                };
-                format!("{id}/{}", js_to_string(&x["columnComment"]))
+                let [id, comment] =
+                    ["columnId", "columnComment"].map(|name| js_to_string(&x[name]));
+                format!("{id}/{comment}")
             })
             .collect();
         let text = format!(

@@ -149,7 +149,7 @@ impl Parent {
         Ok(locals.iter().map(parse).collect())
     }
 
-    fn prepare(&mut self, header: &Value) -> Result<Value, CopyError> {
+    pub fn prepare(&mut self, header: &Value) -> Result<Value, CopyError> {
         let reply = self.request(json!({ "msgtype": "copyPrepare", "header": header }))?;
         match reply["unsupported"].as_str() {
             Some(reason) => Err(CopyError::Unsupported(reason.to_string())),

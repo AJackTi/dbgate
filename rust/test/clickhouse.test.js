@@ -29,7 +29,6 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function testServer() {
   const serverUrl = clickhouse.connection.databaseUrl;
-  let hasExceptionTag;
   const run = sql => clickhouse.run(sql, DATABASE_NAME);
   const create = (implementation, processName, override = {}) =>
     new TestProcess(implementation, processName, { ...clickhouse.connection, ...override });
@@ -37,8 +36,6 @@ function testServer() {
   before(async () => {
     await clickhouse.run(`CREATE DATABASE ${quotedDatabase}`);
     await run(fs.readFileSync(path.join(__dirname, 'schema-clickhouse.sql'), 'utf-8'));
-    const [major, minor] = (await run('SELECT version()')).split('.').map(Number);
-    hasExceptionTag = major > 25 || (major == 25 && minor >= 11);
   });
   after(async () => {
     await clickhouse.run(`DROP DATABASE ${quotedDatabase}`);
@@ -166,9 +163,13 @@ function testServer() {
       await compare(x => query(x, sql.replace('integers = 0', 'integers = 1').replace(/toDecimal.* AS d,/, '')));
     });
 
-    test('queryData: timeout has no effect', async () => {
+    test('queryData: timeout', async () => {
       const sql = 'SELECT sum(sleepEachRow(0.1)) AS x FROM numbers(15) SETTINGS max_block_size = 1';
-      const { rows } = await compare(x => query(x, sql, { commandTimeout: 200 }));
+      for (const x of implementations) {
+        const { errorMessage } = await query(x, sql, { commandTimeout: 200 });
+        assert.match(errorMessage, /^Timeout exceeded/);
+      }
+      const { rows } = await compare(x => query(x, sql, { commandTimeout: 5000 }));
       assert.deepEqual(rows, [{ x: 0 }]);
     });
 
@@ -316,8 +317,8 @@ function testServer() {
         // changes are detected by time in seconds
         await sleep(1100);
       }
-      // materialized views are lost by the first refresh, they are missing in the list of modifications
-      assert.equal((await getStructure('rust')).views.length, 1);
+      // including the materialized view
+      assert.equal((await getStructure('rust')).views.length, 2);
     });
 
     test('messages not implemented in Rust', async () => {
@@ -623,10 +624,12 @@ function testServer() {
       assert.deepEqual(rest, { x: 0 });
       assert.equal(recordsets[0].content.length, number + 2);
 
-      // it was already reported by the JS driver only when the server marks it
       const jsMessages = normalizeSessionMessages(await processes.js.execute({ msgtype: 'executeQuery', sql }));
-      assert.equal(jsMessages.filter(x => x.info?.severity == 'error').length, hasExceptionTag ? 1 : 0);
-      if (hasExceptionTag) assert.equal(jsMessages[0].info.message, info.message);
+      const jsErrors = jsMessages.filter(x => x.info?.severity == 'error');
+      assert.deepEqual(
+        jsErrors.map(x => x.info.message),
+        [info.message]
+      );
     });
 
     test('executeReader', async () => {
@@ -653,10 +656,9 @@ function testServer() {
       compare(async x => {
         const results = [];
         for (const command of ['beginTransaction', 'commitTransaction', 'rollbackTransaction']) {
-          const from = processes[x].messages.length;
-          processes[x].send({ msgtype: 'executeControlCommand', command });
-          const message = await processes[x].waitFor(m => ['info', 'done'].includes(m.msgtype), from);
-          results.push(message.info?.message ?? message);
+          results.push(
+            normalizeSessionMessages(await processes[x].execute({ msgtype: 'executeControlCommand', command }))
+          );
         }
         results.push(await processes[x].execute({ msgtype: 'setIsolationLevel', level: 'SERIALIZABLE' }));
         return results;

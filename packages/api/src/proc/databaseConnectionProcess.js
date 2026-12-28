@@ -413,6 +413,7 @@ async function handleSaveTableData({ msgid, changeSet }) {
   await waitStructure();
   try {
     const driver = requireEngineDriver(storedConnection);
+    ensureExecuteCustomScript(driver);
     const script = driver.createSaveChangeSetScript(changeSet, analysedStructure, () =>
       changeSetToSql(changeSet, analysedStructure, driver.dialect)
     );

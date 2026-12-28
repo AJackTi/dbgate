@@ -31,7 +31,7 @@ function getFieldType(field) {
     case 'T':
       return 'datetime';
     case 'B':
-      return 'duouble';
+      return 'double';
     case 'M':
       return 'varchar(max)';
     default:
@@ -66,6 +66,12 @@ function createJsStream({ downloadedFile, encoding, includeDeletedRecords, limit
       // Open the DBF file
       const dbf = await DBFFile.open(downloadedFile, { encoding, includeDeletedRecords });
 
+      // the library would return random rows
+      const { size } = await fs.promises.stat(downloadedFile);
+      if (size < dbf._headerLength + dbf.recordCount * dbf._recordLength) {
+        throw new Error('DBGM-00000 DBF file is not complete');
+      }
+
       pass.write({
         __isStreamHeader: true,
         columns: getColumns(dbf),
@@ -86,7 +92,7 @@ function createJsStream({ downloadedFile, encoding, includeDeletedRecords, limit
     } catch (error) {
       // If any error occurs, destroy the stream with the error
       logger.error(extractErrorLogData(error), 'DBGM-00187 Error reading DBF file');
-      pass.end();
+      pass.destroy(error);
     }
   })();
 

@@ -933,3 +933,12 @@ export function shortenIdentifier(s: string, maxLength?: number) {
   const restLength = maxLength - 10 - partLength;
   return s.substring(0, partLength) + '_' + hash + '_' + s.substring(s.length - restLength);
 }
+
+/** JSON of arrays and objects, which don't have any other text. Other values (including dates) return undefined. */
+export function getObjectJson(value): string | undefined {
+  if (value == null || typeof value != 'object') return undefined;
+  const hasText = value.toString && value.toString !== Object.prototype.toString;
+  if (hasText && !Array.isArray(value)) return undefined;
+  const text = value.toJSON?.();
+  return typeof text == 'string' ? text : JSON.stringify(value);
+}

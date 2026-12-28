@@ -8,7 +8,9 @@ use super::client::{encode_ucs2, Client, QueryHandler};
 use super::js_values::*;
 use super::rows::{js_power_of_10, js_round};
 use super::types::*;
-use crate::copy::json::{parse_iso_date, string_token, template_text, unescape, Fields, UNDEFINED};
+use crate::copy::json::{
+    get_property, parse_iso_date, string_token, unescape, value_text, Fields, UNDEFINED,
+};
 use crate::copy::sql::binary_value;
 use crate::db::DbError;
 use crate::rows::DATE_MARK;
@@ -413,16 +415,16 @@ fn write_token_ucs2(out: &mut Vec<u8>, token: &[u8]) {
 
 impl ValueWriter<'_> {
     fn write(&mut self, token: &[u8]) -> ValueResult<()> {
+        // numbers from other databases, which are not exact in JS
+        let number = ["$bigint", "$decimal"]
+            .iter()
+            .find_map(|x| get_property(token, x).filter(|x| token[0] == b'{' && !is_null(x)));
+        let token = number.unwrap_or(token);
         match &self.column.kind {
             Kind::Char { is_unicode, is_max } => {
-                // createTediousBulkInsertStream converts values for types with "char" in the name, varchar is BIGVARCHR
-                let is_converted = self.column.column.type_id != VAR_CHAR;
-                if is_null(token) || (is_converted && !is_truthy(token)) {
+                if is_null(token) {
                     self.put_null_length(*is_max);
                     return Ok(());
-                }
-                if !is_converted && token[0] != b'"' {
-                    return Err("Invalid string.".to_string());
                 }
                 self.write_chars(token, *is_unicode, *is_max)
             }
@@ -431,18 +433,13 @@ impl ValueWriter<'_> {
                     self.out.push(0);
                     return Ok(());
                 }
-                if token[0] != b'"' {
-                    return Err("Invalid string.".to_string());
-                }
+                let Some(text) = self.text_of(token) else {
+                    return Ok(());
+                };
                 self.put_text_pointer();
                 let start = self.out.len();
                 self.out.extend_from_slice(&[0; 4]);
-                if *is_unicode {
-                    write_token_ucs2(self.out, token);
-                } else {
-                    let bytes = self.charset.encode(&unescape(token));
-                    self.out.extend_from_slice(&bytes);
-                }
+                self.put_text(token, text.as_deref(), *is_unicode);
                 let length = (self.out.len() - start - 4) as u32;
                 self.out[start..start + 4].copy_from_slice(&length.to_le_bytes());
                 Ok(())
@@ -508,24 +505,25 @@ impl ValueWriter<'_> {
         self.out.extend_from_slice(&[0; 24]);
     }
 
-    fn write_chars(&mut self, token: &[u8], is_unicode: bool, is_max: bool) -> ValueResult<()> {
-        let text = match token[0] {
-            b'"' => None,
-            DATE_MARK => match self.known.texts.get(token) {
-                Some(text) => Some(text.clone()),
-                None => {
+    /// Text of a value which is not a string, None when the parent process has to be asked for it
+    #[allow(clippy::option_option)]
+    fn text_of(&mut self, token: &[u8]) -> Option<Option<String>> {
+        match token[0] {
+            b'"' => Some(None),
+            DATE_MARK => {
+                let text = self.known.texts.get(token).cloned();
+                if text.is_none() {
                     self.missing.texts.insert(token.to_vec(), String::new());
-                    return Ok(());
                 }
-            },
-            _ => Some(template_text(Some(token))),
-        };
-        // the length is written when it is known
-        let start = self.out.len();
-        self.out
-            .extend_from_slice(if is_max { &[0; 12] } else { &[0; 2] });
-        let data_start = self.out.len();
-        match (&text, is_unicode) {
+                text.map(Some)
+            }
+            _ => Some(Some(value_text(token).into_owned())),
+        }
+    }
+
+    /// `text` is set when `token` is not a string.
+    fn put_text(&mut self, token: &[u8], text: Option<&str>, is_unicode: bool) {
+        match (text, is_unicode) {
             (Some(text), true) => encode_ucs2(self.out, text),
             (None, true) => write_token_ucs2(self.out, token),
             (Some(text), false) => {
@@ -537,6 +535,18 @@ impl ValueWriter<'_> {
                 self.out.extend_from_slice(&bytes);
             }
         }
+    }
+
+    fn write_chars(&mut self, token: &[u8], is_unicode: bool, is_max: bool) -> ValueResult<()> {
+        let Some(text) = self.text_of(token) else {
+            return Ok(());
+        };
+        // the length is written when it is known
+        let start = self.out.len();
+        self.out
+            .extend_from_slice(if is_max { &[0; 12] } else { &[0; 2] });
+        let data_start = self.out.len();
+        self.put_text(token, text.as_deref(), is_unicode);
         let length = self.out.len() - data_start;
         if is_max {
             self.out[start..start + 8].copy_from_slice(&(-2i64).to_le_bytes());
@@ -858,7 +868,14 @@ mod tests {
             "Value must be between 0 and 255, inclusive."
         );
         assert_eq!(write(column(BIT_N, 1, 0, 0), "\"0\"").unwrap(), [1, 1]);
-        assert_eq!(write(column(NVAR_CHAR, 20, 0, 0), "0").unwrap(), [255, 255]);
+        assert_eq!(
+            write(column(NVAR_CHAR, 20, 0, 0), "0").unwrap(),
+            [2, 0, 48, 0]
+        );
+        assert_eq!(
+            write(column(INT_N, 4, 0, 0), r#"{"$bigint":"5"}"#).unwrap(),
+            [4, 5, 0, 0, 0]
+        );
         assert_eq!(
             write(column(NVAR_CHAR, 20, 0, 0), r#""\ud800\n""#).unwrap(),
             [4, 0, 0, 0xd8, 10, 0]

@@ -1,6 +1,8 @@
 const _ = require('lodash');
-const { DatabaseAnalyser } = global.DBGATE_PACKAGES['dbgate-tools'];
+const { DatabaseAnalyser, getLogger, extractErrorLogData } = global.DBGATE_PACKAGES['dbgate-tools'];
 const sql = require('./sql');
+
+const logger = getLogger('sqliteAnalyser');
 
 class Analyser extends DatabaseAnalyser {
   constructor(dbhan, driver, version) {
@@ -145,7 +147,14 @@ class Analyser extends DatabaseAnalyser {
       const viewObj = viewList.find((x) => x.pureName == viewName);
       if (!viewObj) continue;
 
-      const info = await this.driver.query(this.dbhan, `pragma table_info(${this.quoteStringLiteral(viewName)})`);
+      let info;
+      try {
+        info = await this.driver.query(this.dbhan, `pragma table_info(${this.quoteStringLiteral(viewName)})`);
+      } catch (err) {
+        // eg. view of a dropped table
+        logger.warn(extractErrorLogData(err, { viewName }), 'DBGM-00000 Error loading columns of a view');
+        info = { rows: [] };
+      }
       viewObj.columns = info.rows.map((col) => ({
         columnName: col.name,
         dataType: col.type,

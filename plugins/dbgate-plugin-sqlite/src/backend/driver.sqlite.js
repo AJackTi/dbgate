@@ -4,8 +4,8 @@ const stream = require('stream');
 const Analyser = require('./Analyser');
 const driverBases = require('../frontend/drivers');
 const { splitQuery, sqliteSplitterOptions } = require('dbgate-query-splitter');
-const { getLogger, createBulkInsertStreamBase, extractErrorLogData } = global.DBGATE_PACKAGES['dbgate-tools'];
-const { runStreamItem, waitForDrain, modifyRow } = require('./helpers');
+const { getLogger, extractErrorLogData } = global.DBGATE_PACKAGES['dbgate-tools'];
+const { runStreamItem, sendRows, createBulkInsertStream, modifyRow } = require('./helpers');
 const { fromBetterSqlite3 } = require('dbgate-sqlite-dumper/better-sqlite3');
 const { backupWithSqliteDumper, restoreWithSqliteDumper } = require('./sqliteDumperOperations');
 
@@ -107,18 +107,6 @@ const driver = {
     inTransaction();
   },
 
-  async readQueryTask(stmt, pass) {
-    // let sent = 0;
-    const columns = stmt.columns();
-    for (const row of stmt.iterate()) {
-      // sent++;
-      if (!pass.write(modifyRow(row, columns))) {
-        // console.log('WAIT DRAIN', sent);
-        await waitForDrain(pass);
-      }
-    }
-    pass.end();
-  },
   async readQuery(dbhan, sql, structure) {
     const pass = new stream.PassThrough({
       objectMode: true,
@@ -141,12 +129,12 @@ const driver = {
         })),
       }),
     });
-    this.readQueryTask(stmt, pass);
+    sendRows(dbhan.client, stmt, pass);
 
     return pass;
   },
   async writeTable(dbhan, name, options) {
-    return createBulkInsertStreamBase(this, stream, dbhan, name, options);
+    return createBulkInsertStream(this, dbhan, name, options);
   },
   async backupDatabase(connection, settings, runner) {
     return backupWithSqliteDumper(this, connection, settings, runner, {

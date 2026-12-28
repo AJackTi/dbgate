@@ -160,11 +160,11 @@ async function nativeReadQuery(dbhan, sql, structure) {
   });
 
   q.on('error', err => {
-    console.error(err);
-    pass.end();
+    pass.destroy(err);
   });
 
   q.on('done', () => {
+    if (pass.destroyed) return;
     if (currentRow) pass.write(currentRow);
     pass.end();
   });

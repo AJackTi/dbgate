@@ -142,10 +142,6 @@ impl Driver for PgDriver {
         self.client.simple_query(sql, &mut adapter)
     }
 
-    fn reports_reader_errors(&self) -> bool {
-        false
-    }
-
     fn error_line(&self, sql: &str, err: &DbError) -> Option<u64> {
         let DbError::Db(message) = err else {
             return None;

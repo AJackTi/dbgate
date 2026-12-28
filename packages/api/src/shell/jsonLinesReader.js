@@ -14,7 +14,13 @@ class ParseStream extends stream.Transform {
     this.rowsWritten = 0;
   }
   _transform(chunk, encoding, done) {
-    const obj = JSON.parse(chunk);
+    let obj;
+    try {
+      obj = JSON.parse(chunk);
+    } catch (err) {
+      done(err);
+      return;
+    }
     if (!this.wasHeader) {
       if (!obj.__isStreamHeader) {
         this.push({

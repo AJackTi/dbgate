@@ -1,3 +1,4 @@
+const pick = require('lodash/pick');
 const { fullNameToString, getLogger } = require('dbgate-tools');
 const requireEngineDriver = require('../utility/requireEngineDriver');
 const { connectUtility } = require('../utility/connectUtility');
@@ -36,7 +37,7 @@ async function tableWriter({ connection, schemaName, pureName, driver, systemCon
       driver,
       dbhan,
       pureName,
-      createStringId: options.createStringId,
+      ...pick(options, ['createStringId', 'dropIfExists', 'truncate']),
     });
   } catch (err) {
     if (options.progressName) {

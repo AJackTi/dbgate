@@ -24,6 +24,20 @@ describe('jsonLinesReader', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  test('invalid line is reported', async () => {
+    const fileName = path.join(tmpDir, 'invalid.jsonl');
+    fs.writeFileSync(fileName, '{"a":1}\n{"a":\n{"a":3}\n');
+    const read = async () => {
+      const reader = await jsonLinesReader({ fileName });
+      const streams = Array.isArray(reader) ? reader : [reader];
+      await stream.promises.pipeline(
+        ...streams,
+        new stream.Writable({ objectMode: true, write: (chunk, encoding, done) => done() })
+      );
+    };
+    await expect(read()).rejects.toThrow(/JSON/);
+  });
+
   test('reads row containing U+2028 and U+2029 with exact original value', async () => {
     const value = 'prefix\u2028middle\u2029suffix';
     const fileName = path.join(tmpDir, 'u2028.jsonl');

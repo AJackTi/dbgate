@@ -210,13 +210,12 @@ describe('database process', () => {
     });
 
     test('error in COMMIT is reported', async () => {
-      // not compared, JS process doesn't wait for COMMIT and reports success
-      const { errorMessage } = await save('rust', {
-        updates: [{ ...table, condition: { id: 1 }, fields: { dep_id: 12345 } }],
-      });
+      const { errorMessage } = await compare(x =>
+        save(x, { updates: [{ ...table, condition: { id: 1 }, fields: { dep_id: 12345 } }] })
+      );
       assert.match(errorMessage, /foreign key constraint/);
       assert.doesNotMatch(dump(), /12345/);
-      const { rows } = await processes.rust.request({ msgtype: 'queryData', sql: 'SELECT 1 AS x' });
+      const { rows } = await compare(x => processes[x].request({ msgtype: 'queryData', sql: 'SELECT 1 AS x' }));
       assert.deepEqual(rows, [{ x: 1 }]);
     });
 
@@ -524,6 +523,29 @@ describe('session process', () => {
       }
       return results;
     });
+  });
+
+  test('failed executeReader', async () => {
+    const sql = 'SELECT 10 / (3 - x) AS y FROM generate_series(1, 5) x';
+    const [failed] = await compare(x =>
+      processes[x].execute({ msgtype: 'executeReader', jslid: 'failed', sql }).then(normalizeSessionMessages)
+    );
+    assert.match(failed.info.message, /division by zero/);
+  });
+
+  test('failed control command', async () => {
+    const messages = await compare(async x => {
+      const session = new TestProcess(x, 'sessionProcess');
+      session.connectSession(database);
+      const sql = `BEGIN; CREATE TEMPORARY TABLE deferred (id int UNIQUE DEFERRABLE INITIALLY DEFERRED);
+        INSERT INTO deferred VALUES (1), (1)`;
+      await session.execute({ msgtype: 'executeQuery', sql });
+      const res = await session.execute({ msgtype: 'executeControlCommand', command: 'commitTransaction' });
+      await session.close();
+      return normalizeSessionMessages(res);
+    });
+    assert.match(messages[0].info.message, /duplicate key/);
+    assert.equal(messages.at(-1).msgtype, 'done');
   });
 
   test('rows are published before the query ends', async () => {

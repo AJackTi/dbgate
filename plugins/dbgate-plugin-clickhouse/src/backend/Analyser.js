@@ -81,7 +81,7 @@ class Analyser extends DatabaseAnalyser {
 
     return {
       tables: tableModificationsQueryData.rows.filter((x) => x.tableEngine != 'View'),
-      views: tableModificationsQueryData.rows.filter((x) => x.tableEngine == 'View'),
+      views: tableModificationsQueryData.rows.filter((x) => x.tableEngine.endsWith('View')),
     };
   }
 

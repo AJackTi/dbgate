@@ -8,7 +8,9 @@ use crc32fast::Hasher;
 use serde_json::{json, Map, Value};
 
 use super::{is_js_space, unsupported};
-use crate::copy::json::{get_property, string_token, template_text, unescape, Fields, UNDEFINED};
+use crate::copy::json::{
+    get_property, string_token, template_text, unescape, value_text, Fields, UNDEFINED,
+};
 use crate::copy::writers::{WriteResult, Writer};
 use crate::copy::{CopyError, Parent};
 use crate::rows::{DATE_MARK, OBJECT_MARK};
@@ -73,8 +75,6 @@ enum Cell {
     /// The cell doesn't exist and it doesn't extend the range
     Missing,
     Null,
-    /// The cell is not written, but its row is
-    Empty,
     Number(String),
     Boolean(bool),
     Text(String),
@@ -88,7 +88,8 @@ fn cell(token: &[u8]) -> Result<Cell, CopyError> {
         b't' => Cell::Boolean(true),
         b'f' => Cell::Boolean(false),
         b'{' => return object_cell(token),
-        b'[' | DATE_MARK | OBJECT_MARK => return Err(unsupported("array or date in XLSX cell")),
+        b'[' | OBJECT_MARK => Cell::Text(value_text(token).into_owned()),
+        DATE_MARK => return Err(unsupported("date in XLSX cell")),
         _ if token == UNDEFINED => Cell::Missing,
         _ => Cell::Number(text()),
     })
@@ -99,14 +100,14 @@ fn object_cell(token: &[u8]) -> Result<Cell, CopyError> {
         return scalar_cell(value);
     }
     if let Some(value) = get_property(token, "$bigint") {
-        let digits = unescape(value);
-        let is_valid = value[0] == b'"' && {
-            let digits = digits.strip_prefix('-').unwrap_or(&digits);
+        let digits = Some(value).filter(|x| x[0] == b'"').map(unescape);
+        let digits = digits.filter(|x| {
+            let digits = x.strip_prefix('-').unwrap_or(x);
             !digits.is_empty() && digits.bytes().all(|x| x.is_ascii_digit())
-        };
-        if !is_valid {
+        });
+        let Some(digits) = digits else {
             return Err(unsupported("unexpected $bigint"));
-        }
+        };
         return Ok(match digits.parse::<i64>() {
             Ok(number) if number.unsigned_abs() <= MAX_SAFE_BIGINT => {
                 Cell::Number(number.to_string())
@@ -118,14 +119,7 @@ fn object_cell(token: &[u8]) -> Result<Cell, CopyError> {
     if let Some(value) = encoded.and_then(|x| get_property(x, "base64")) {
         return scalar_cell(value);
     }
-    // the object is used as a cell in JS
-    let is_cell = ["v", "f", "c", "t", "l", "z", "F"]
-        .iter()
-        .any(|x| get_property(token, x).is_some());
-    match is_cell {
-        true => Err(unsupported("object with properties of XLSX cell")),
-        false => Ok(Cell::Empty),
-    }
+    Ok(Cell::Text(value_text(token).into_owned()))
 }
 
 /// Value from `$decimal` or `$binary`, which is always a string from databases
@@ -156,7 +150,7 @@ impl<'a> XlsxWriter<'a> {
     /// Adds a cell to `cells`.
     fn write_cell(&mut self, column: usize, value: Cell) -> WriteResult {
         let (content, kind) = match value {
-            Cell::Missing | Cell::Null | Cell::Empty => return Ok(()),
+            Cell::Missing | Cell::Null => return Ok(()),
             Cell::Number(text) => (text.into_bytes(), ""),
             Cell::Boolean(value) => (vec![b'0' + u8::from(value)], " t=\"b\""),
             Cell::Text(text) => {
@@ -300,9 +294,10 @@ mod tests {
             Some(Cell::Text("1000000000000000".into()))
         );
         assert_eq!(bigint(" 1"), None);
-        assert_eq!(cell(b"{\"a\":1}").ok(), Some(Cell::Empty));
-        assert!(cell(b"{\"v\":1}").is_err());
-        assert!(cell(b"[1]").is_err());
+        assert!(cell(b"{\"$bigint\":5}").is_err());
+        for text in ["{\"a\":1}", "{\"v\":1}", "[1]"] {
+            assert_eq!(cell(text.as_bytes()).ok(), Some(Cell::Text(text.into())));
+        }
     }
 
     #[test]

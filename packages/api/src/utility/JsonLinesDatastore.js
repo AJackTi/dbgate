@@ -14,6 +14,11 @@ const { getRustSidecarPath } = require('./rustSidecarPath');
 
 const logger = getLogger('JsonLinesDatastore');
 
+function getSearchedText(value) {
+  if (value == null) return '';
+  return typeof value == 'object' ? JSON.stringify(value) : String(value);
+}
+
 class JsonLinesDatastore {
   constructor(file, formatterFunction) {
     this.file = file;
@@ -31,6 +36,10 @@ class JsonLinesDatastore {
     }
     // sort key -> finished sorted copy, reused by later requests for the same sort
     this.sortedFiles = {};
+    // sorted copies of previous versions of the file, they can be still opened by a request in progress
+    this.obsoleteSortedFiles = [];
+    // changed with every change of the file
+    this.version = 0;
     // sort key -> in-flight creation, so that concurrent requests share one generated file
     this.sortPromises = {};
     // every path this datastore has created in jsldir(), for cleanup in dispose()
@@ -80,12 +89,29 @@ class JsonLinesDatastore {
     }
   }
 
+  // Sorted copies don't contain new rows
+  _forgetSortedFiles() {
+    this.version += 1;
+    this.sortPromises = {};
+    for (const sortedFile of this.obsoleteSortedFiles) {
+      this.generatedFiles.delete(sortedFile);
+      fs.unlink(sortedFile, err => {
+        if (err && err.code != 'ENOENT') {
+          logger.warn(extractErrorLogData(err), 'DBGM-00000 Failed to delete temporary sorted data file');
+        }
+      });
+    }
+    this.obsoleteSortedFiles = Object.values(this.sortedFiles);
+    this.sortedFiles = {};
+  }
+
   async notifyChanged(callback) {
     this.notifyChangedCallback = callback;
     // file is written by a running query, which only adds new rows
     this.isAppended = true;
     await lock.acquire('reader', async () => {
       await this._closeReader();
+      this._forgetSortedFiles();
     });
     const call = this.notifyChangedCallback;
     this.notifyChangedCallback = null;
@@ -175,7 +201,7 @@ class JsonLinesDatastore {
     // });
   }
 
-  async _ensureReader(offset, filter, sort) {
+  async _ensureReader(offset, filter, sort, sortedFile = null) {
     if (
       this.readedDataRowCount > offset ||
       stableStringify(filter) != stableStringify(this.currentFilter) ||
@@ -184,7 +210,7 @@ class JsonLinesDatastore {
       await this._closeReader();
     }
     if (!this.reader) {
-      const reader = await this._openReader(sort ? this.sortedFiles[stableStringify(sort)] : this.file);
+      const reader = await this._openReader(sortedFile ?? this.file);
       this.reader = reader;
       this.currentFilter = filter;
       this.currentSort = sort;
@@ -225,8 +251,10 @@ class JsonLinesDatastore {
     // Register the path before the sort starts, so that dispose() also removes a partial file.
     this.generatedFiles.add(sortedFile);
     try {
+      const { version } = this;
       await JsonLinesDatastore.sortFile(this.file, sortedFile, sort);
-      this.sortedFiles[sortKey] = sortedFile;
+      if (version == this.version) this.sortedFiles[sortKey] = sortedFile;
+      else this.obsoleteSortedFiles.push(sortedFile);
       return sortedFile;
     } catch (e) {
       logger.error(extractErrorLogData(e), 'DBGM-00417 Failed to sort data file, returning unsorted results');
@@ -247,9 +275,10 @@ class JsonLinesDatastore {
       return this.sortedFiles[sortKey];
     }
     if (!this.sortPromises[sortKey]) {
-      this.sortPromises[sortKey] = this._createSortedFile(sortKey, sort).finally(() => {
-        delete this.sortPromises[sortKey];
+      const promise = this._createSortedFile(sortKey, sort).finally(() => {
+        if (this.sortPromises[sortKey] == promise) delete this.sortPromises[sortKey];
       });
+      this.sortPromises[sortKey] = promise;
     }
     return this.sortPromises[sortKey];
   }
@@ -307,7 +336,7 @@ class JsonLinesDatastore {
     }
     const res = new Set();
     await this.enumRows(row => {
-      if (!filterName(search, row[field])) return true;
+      if (!filterName(search, getSearchedText(row[field]))) return true;
       res.add(row[field]);
       return res.size < 100;
     });
@@ -319,12 +348,11 @@ class JsonLinesDatastore {
     const nativeRows = await this._getNativeRows(offset, limit, filter, sort);
     if (nativeRows) return nativeRows;
     const res = [];
-    if (sort && !(await this._ensureSortedFile(sort))) {
-      // sorting failed, fall back to unsorted results
-      sort = null;
-    }
+    const sortedFile = sort ? await this._ensureSortedFile(sort) : null;
+    // sorting failed, fall back to unsorted results
+    if (!sortedFile) sort = null;
     await lock.acquire('reader', async () => {
-      await this._ensureReader(offset, filter, sort);
+      await this._ensureReader(offset, filter, sort, sortedFile);
       // console.log(JSON.stringify(this.currentFilter, undefined, 2));
       for (let i = 0; i < limit; i += 1) {
         const line = await this._readLine(true);

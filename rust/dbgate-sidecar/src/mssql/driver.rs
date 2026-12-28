@@ -185,11 +185,6 @@ impl Driver for MssqlDriver {
         Ok(())
     }
 
-    /// JS driver only ends the file.
-    fn reports_reader_errors(&self) -> bool {
-        false
-    }
-
     /// Errors from the server are reported as messages with their lines.
     fn error_line(&self, _sql: &str, _err: &DbError) -> Option<u64> {
         None

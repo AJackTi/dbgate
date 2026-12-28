@@ -104,16 +104,19 @@ class MsSqlDumper extends SqlDumper {
   }
 
   renameObject(obj, newname) {
-    this.putCmd("^execute sp_rename '%f', '%s', 'OBJECT'", obj, newname);
+    this.putCmd("^execute sp_rename %s, %s, 'OBJECT'", this.fullNameString(obj), this.unicodeString(newname));
   }
 
   changeObjectSchema(obj, newschema) {
-    this.putCmd("^execute sp_changeobjectowner '%f', '%s'", obj, newschema);
+    this.putCmd('^execute sp_changeobjectowner %s, %s', this.fullNameString(obj), this.unicodeString(newschema));
   }
 
   dropTable(obj, options = {}) {
     if (options.testIfExists) {
-      this.put("IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'%f') AND type in (N'U'))&n", obj);
+      this.put(
+        "IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(%s) AND type in (N'U'))&n",
+        this.fullNameString(obj)
+      );
     }
     super.dropTable(obj, options);
   }
@@ -132,7 +135,7 @@ class MsSqlDumper extends SqlDumper {
   }
 
   guessDefaultName(col) {
-    return col.defaultConstraint || `DF_${col.schemaName || 'dbo'}_${col.pureName}_col.columnName`;
+    return col.defaultConstraint || `DF_${col.schemaName || 'dbo'}_${col.pureName}_${col.columnName}`;
   }
 
   createDefault(col) {
@@ -145,7 +148,21 @@ class MsSqlDumper extends SqlDumper {
   }
 
   renameColumn(column, newcol) {
-    this.putCmd("^execute sp_rename '%f.%i', '%s', 'COLUMN'", column, column.columnName, newcol);
+    this.putCmd(
+      "^execute sp_rename %s, %s, 'COLUMN'",
+      this.fullNameString(column, column.columnName),
+      this.unicodeString(newcol)
+    );
+  }
+
+  unicodeString(value) {
+    return `N'${this.escapeString(String(value))}'`;
+  }
+
+  /** Quoted name inside of a string literal, eg. a parameter of OBJECT_ID or sp_rename */
+  fullNameString({ schemaName, pureName }, columnName = null) {
+    const names = [schemaName, pureName, columnName].filter(x => x);
+    return this.unicodeString(names.map(x => this.dialect.quoteIdentifier(x)).join('.'));
   }
 
   /**
@@ -153,20 +170,19 @@ class MsSqlDumper extends SqlDumper {
    */
   dropTableCommentIfExists(table) {
     const { schemaName, pureName } = table;
-
-    const fullName = `${schemaName && schemaName + '.'}${pureName}`;
+    const fullName = this.fullNameString(table);
 
     this.put('&>^if ^exists (&n');
     this.put('&>^select 1 ^from sys.extended_properties&n');
-    this.put("^where major_id = OBJECT_ID('%s')&n", fullName);
+    this.put('^where major_id = OBJECT_ID(%s)&n', fullName);
     this.put('^and minor_id = 0&n');
     this.put("^and name = N'MS_Description'&<&<&n");
     this.put(')&n');
     this.put('&>^begin&n');
     this.put('&>^exec sp_dropextendedproperty&n');
     this.put("@name = N'MS_Description',&n");
-    this.put("@level0type = N'SCHEMA', @level0name = '%s',&n", schemaName);
-    this.put("@level1type = N'TABLE',  @level1name = '%s'&<&n", pureName);
+    this.put("@level0type = N'SCHEMA', @level0name = %s,&n", this.unicodeString(schemaName || 'dbo'));
+    this.put("@level1type = N'TABLE',  @level1name = %s&<&n", this.unicodeString(pureName));
     this.put('^end');
     this.endCommand();
   }
@@ -179,9 +195,9 @@ class MsSqlDumper extends SqlDumper {
     if (!objectComment) return;
 
     this.put('&>^exec sp_addextendedproperty&n');
-    this.put("@name = N'MS_Description', @value = N'%s',&n", objectComment);
-    this.put("@level0type = N'SCHEMA', @level0name = '%s',&n", schemaName || 'dbo');
-    this.put("@level1type = N'TABLE',  @level1name = '%s&<'", pureName);
+    this.put("@name = N'MS_Description', @value = %s,&n", this.unicodeString(objectComment));
+    this.put("@level0type = N'SCHEMA', @level0name = %s,&n", this.unicodeString(schemaName || 'dbo'));
+    this.put("@level1type = N'TABLE',  @level1name = %s&<", this.unicodeString(pureName));
     this.endCommand();
   }
 
@@ -201,24 +217,24 @@ class MsSqlDumper extends SqlDumper {
    */
   dropColumnCommentIfExists(column) {
     const { schemaName, columnName, pureName } = column;
-    const fullName = `${schemaName && schemaName + '.'}${pureName}`;
+    const fullName = this.fullNameString(column);
 
     this.put('&>^if ^exists (&n');
     this.put('&>^select 1 ^from sys.extended_properties&n');
-    this.put("^where major_id = OBJECT_ID('%s')&n", fullName);
+    this.put('^where major_id = OBJECT_ID(%s)&n', fullName);
     this.put(
-      "^and minor_id = (^select column_id ^from sys.columns ^where object_id = OBJECT_ID('%s') ^and name = '%s')&n",
+      '^and minor_id = (^select column_id ^from sys.columns ^where object_id = OBJECT_ID(%s) ^and name = %s)&n',
       fullName,
-      columnName
+      this.unicodeString(columnName)
     );
     this.put("^and name = N'MS_Description'&<&<&n");
     this.put(')&n');
     this.put('&>^begin&n');
     this.put('&>^exec sp_dropextendedproperty&n');
     this.put("@name = N'MS_Description',&n");
-    this.put("@level0type = N'SCHEMA', @level0name = '%s',&n", schemaName);
-    this.put("@level1type = N'TABLE',  @level1name = '%s',&n", pureName);
-    this.put("@level2type = N'COLUMN', @level2name = '%s'&<&n", columnName);
+    this.put("@level0type = N'SCHEMA', @level0name = %s,&n", this.unicodeString(schemaName || 'dbo'));
+    this.put("@level1type = N'TABLE',  @level1name = %s,&n", this.unicodeString(pureName));
+    this.put("@level2type = N'COLUMN', @level2name = %s&<&n", this.unicodeString(columnName));
     this.put('^end');
     this.endCommand();
   }
@@ -232,10 +248,10 @@ class MsSqlDumper extends SqlDumper {
 
     this.put('&>^exec sp_addextendedproperty&n');
     this.put("@name = N'MS_Description', ");
-    this.put(`@value = N'%s',&n`, columnComment);
-    this.put("@level0type = N'SCHEMA', @level0name = '%s',&n", schemaName);
-    this.put("@level1type = N'TABLE',  @level1name = '%s',&n", pureName);
-    this.put("@level2type = N'COLUMN', @level2name = '%s&<'", columnName);
+    this.put(`@value = %s,&n`, this.unicodeString(columnComment));
+    this.put("@level0type = N'SCHEMA', @level0name = %s,&n", this.unicodeString(schemaName || 'dbo'));
+    this.put("@level1type = N'TABLE',  @level1name = %s,&n", this.unicodeString(pureName));
+    this.put("@level2type = N'COLUMN', @level2name = %s&<", this.unicodeString(columnName));
     this.endCommand();
   }
 

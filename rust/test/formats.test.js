@@ -583,7 +583,6 @@ describe('DBF reader', () => {
   });
 
   test('wrong files', async () => {
-    // errors are only logged in JS and the import is successful
     const cases = [
       content => Buffer.alloc(0),
       content => Buffer.from('not a DBF file'),
@@ -593,8 +592,11 @@ describe('DBF reader', () => {
         content.writeInt32LE(1000, 4);
       },
     ];
-    for (const change of cases) await toJson(await createFile(change), {}, { sidecars: 0 });
-    await toJson(file('not-existing.dbf'), {}, { sidecars: 0 });
+    for (const [index, change] of cases.entries()) {
+      const { error } = await toJson(await createFile(change), {}, { sidecars: 0 });
+      assert.ok(error, `case ${index}`);
+    }
+    assert.ok((await toJson(file('not-existing.dbf'), {}, { sidecars: 0 })).error);
   });
 });
 
@@ -629,16 +631,22 @@ describe('XLSX writer', () => {
     });
     await write(jsonLines(ROWS), {}, { more }, { sidecars: 6 });
     // one of sheets is created by the JS implementation
-    const fileName = writeFile('sheet-js.jsonl', jsonLines([columnHeader(['id']), { id: [1, '2'] }]));
+    const fileName = writeFile('sheet-js.jsonl', jsonLines([columnHeader(['id']), { id: { $bigint: 5 } }]));
     const mixed = { reader: ['jsonLinesReader', { fileName }], writer: ['excel.writer', { sheetName: 'js' }] };
     await write(jsonLines(ROWS), {}, { more: [mixed, ...more] }, { sidecars: 7, refusals: 1 });
   });
 
+  test('arrays and objects', async () => {
+    const values = [[1, 2], { v: 5, t: 'n' }, { a: '<&"é' }, [], {}];
+    const { content } = await write(jsonLines([columnHeader(['id']), ...values.map(id => ({ id }))]));
+    const sheet = xlsx.read(content).Sheets['My sheet'];
+    values.forEach((x, index) => assert.equal(sheet[`A${index + 2}`].v, JSON.stringify(x)));
+  });
+
   test('JS implementation is used for the rest', async () => {
-    for (const row of [{ id: [1, 2] }, { id: { v: 5, t: 'n' } }]) {
-      // rows are counted only once
-      await write(jsonLines([columnHeader(['id']), ...ROWS, row]), {}, {}, { refusals: 1 });
-    }
+    // rows are counted only once
+    const row = { id: { $bigint: 5 } };
+    await write(jsonLines([columnHeader(['id']), ...ROWS, row]), {}, {}, { refusals: 1 });
     assert.equal((await write(jsonLines([{ id: '😀'.repeat(16383) }]))).error, undefined);
     const reader = ['jsonLinesReader', { fileName: writeFile('sheet.jsonl', jsonLines(ROWS)) }];
     await compare({ reader, writer: ['excel.writer', {}] }, 'ods', { sidecars: 0 });

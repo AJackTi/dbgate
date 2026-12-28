@@ -217,11 +217,6 @@ impl Driver for OracleDriver {
         Ok(())
     }
 
-    /// JS driver only ends the file.
-    fn reports_reader_errors(&self) -> bool {
-        false
-    }
-
     /// Lines before the offset, all of them when it is not known
     fn error_line(&self, sql: &str, err: &DbError) -> Option<u64> {
         let offset = match err {

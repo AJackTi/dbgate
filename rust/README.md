@@ -51,8 +51,9 @@ Node processes are still used:
 - for connections with a database URL (except of MongoDB and ClickHouse), AWS IAM, client certificates, `PGSSLMODE`, DbGate Cloud, and for
   sessions in Premium
 - for socket connections on Windows
+- for read-only connections to SQL Server and Oracle, which don't have read-only sessions. Commands are refused there.
 - for SQL Server: named instances, the `msnodesqlv8` driver, Windows and Microsoft Entra authentication
-- for Oracle: thick mode, SID, columns with objects, cursors or `BFILE`
+- for Oracle: thick mode, SSL, SID, columns with objects, cursors or `BFILE`
 - for MongoDB: `mongodb+srv`, more hosts, mongos, secondaries, unknown URL options, export of the data grid to XML
 - for ClickHouse: read-only connections, SSH tunnels, a proxy from environment variables, unknown URL parameters
 - for Redis and the other databases
@@ -92,7 +93,7 @@ script finishes.
 Paging, filtering, sorting, field values and saving of changes in JSONL files run in one shared process
 (`dbgate-sidecar jslProcess`, `packages/api/src/utility/rustJsl.js`). Requests which it refuses (broken lines, unusual conditions,
 formatter functions) are processed in JS. Sorted results contain only positions of rows and are stored in the `jsl` directory
-until the file is closed. Unlike in JS, equal rows always keep their order, and a file is sorted again after it was changed.
+until the file is closed.
 
 ## MongoDB
 
@@ -102,27 +103,8 @@ session to the Node process.
 
 ## Known differences
 
-These are errors of the Node processes, which are not repeated:
-
-- MySQL: wrong password is reported as an error of the connection, the Node process exits without a message
-- MySQL: `CALL` of a procedure returning a result works outside of the SQL editor, the Node process crashes
-- MySQL: `sha256_password` user with an empty password can connect
-- SQLite: database with an invalid view (eg. of a dropped table) can be opened, the view only has no columns
 - SQLite: results loaded before reaching the limit of rows are kept
-- SQLite: failed reading of a query into a file is finished, the Node process never answers
-- error in `COMMIT` is reported when saving data
-- PostgreSQL and SQLite: when a query fails during an export, the export fails. In the Node process, the export looks
-  successful, but the file is not complete.
-- import of a JSON lines file with an invalid line reports an error, the Node process exits without it
-- SQLite: table can be copied inside of one database, the Node process fails with `database is locked`
-- SQL Server: binary values (`{$binary}`) can be imported, the Node process refuses them with `Invalid buffer.`
-- SQL Server: import without known columns (eg. an empty file) does nothing, the Node process fails
 - SQL Server: more errors of one command are joined in the message of the error, it is empty in the Node process
-- Oracle: a query which fails during an export is reported
-- MongoDB: exports are complete, the Node process can lose rows
-- MongoDB: import of no rows or of a multiple of 101 rows succeeds, invalid values are reported
-- ClickHouse: 64-bit integers and decimals keep their exact value
-- ClickHouse: errors in the middle of a result and failed inserts are reported, names of imported tables are quoted
 - MongoDB: documents with regular expressions valid only in PCRE are shown
 
 Other differences in import and export:

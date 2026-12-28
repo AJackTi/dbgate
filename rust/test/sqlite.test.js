@@ -330,13 +330,15 @@ describe('database process', () => {
     const other = sqlite.openClient(file);
     other.exec('CREATE TABLE t (a); CREATE VIEW v AS SELECT * FROM missing');
     other.close();
-    // not compared, JS process exits
-    const process = create('rust', 'databaseConnectionProcess', { databaseFile: file });
-    await process.connectDatabase('invalid.db');
-    const { structure } = await process.request({ msgtype: 'getStructure' });
-    assert.equal(structure.tables.length, 1);
-    assert.deepEqual(structure.views[0].columns, []);
-    await process.close();
+    const { tables, views } = await compare(async x => {
+      const process = create(x, 'databaseConnectionProcess', { databaseFile: file });
+      await process.connectDatabase('invalid.db');
+      const { structure } = await process.request({ msgtype: 'getStructure' });
+      await process.close();
+      return structure;
+    });
+    assert.equal(tables.length, 1);
+    assert.deepEqual(views[0].columns, []);
   });
 });
 
@@ -434,10 +436,12 @@ describe('session process', () => {
       assert.ok(content.length > 1);
       index += 1;
     }
-    // not compared, JS process never sends message "done"
     for (const sql of ['SELEC', 'CREATE TABLE s4 (a)']) {
-      const messages = await processes.rust.execute({ msgtype: 'executeReader', jslid: 'reader-error', sql });
-      assert.equal(messages[0].info.severity, 'error');
+      for (const x of implementations) {
+        const messages = await processes[x].execute({ msgtype: 'executeReader', jslid: 'reader-error', sql });
+        assert.equal(messages[0].info.severity, 'error');
+        assert.equal(messages.at(-1).msgtype, 'done');
+      }
     }
   });
 

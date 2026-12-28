@@ -128,8 +128,7 @@ describe('MongoDB copy', { skip }, () => {
 
   for (const [name, props] of WRITERS) {
     const title = `${name} ${JSON.stringify(props)}`;
-    // JS loses some rows of bigger collections
-    for (const pureName of ['types', 'empty', 'v_people', 'missing']) {
+    for (const pureName of ['types', 'empty', 'v_people', 'missing', 'people']) {
       test(`${pureName} to ${title}`, () =>
         compareFiles({ reader: ['tableReader', { connection, pureName }], writer: [name, props], options }));
     }
@@ -317,16 +316,42 @@ describe('MongoDB copy', { skip }, () => {
     return compareImport(['tableReader', { connection: { ...sqlite.connection, databaseFile }, pureName: 't' }]);
   });
 
-  // the JS implementation loses some rows, or it never finishes
   test('copy of a collection', async () => {
     const reader = ['tableReader', { connection, pureName: 'people' }];
-    const writer = ['tableWriter', { connection, pureName: 'copied' }];
-    const { error } = await runners.rust.run({ reader, writer, options });
-    assert.equal(error, null);
-    const [source, copied] = await Promise.all(['people', 'copied'].map(x => readExact(db.collection(x))));
-    // integers out of the safe range are not converted back
-    const withoutCode = rows => rows.map(x => x.replace(/"code":{"\$[a-z]+\w+":"[0-9]+"}/, ''));
-    assert.deepEqual(withoutCode(copied), withoutCode(source));
+    for (const [name, runner] of Object.entries(runners)) {
+      const pureName = `copied_${name}`;
+      const { error } = await runner.run({ reader, writer: ['tableWriter', { connection, pureName }], options });
+      assert.equal(error, null);
+      const [source, copied] = await Promise.all(['people', pureName].map(x => readExact(db.collection(x))));
+      // integers out of the safe range are not converted back
+      const withoutCode = rows => rows.map(x => x.replace(/"code":{"\$[a-z]+\w+":"[0-9]+"}/, ''));
+      assert.deepEqual(withoutCode(copied), withoutCode(source));
+    }
+  });
+
+  test('replaced collections', async () => {
+    const collection = db.collection('replaced');
+    const rows = range(150, x => ({ _id: x }));
+    for (const props of [{ dropIfExists: true }, { truncate: true }, {}]) {
+      for (const runner of Object.values(runners)) {
+        for (const isMissing of [false, true]) {
+          for (const imported of [rows, []]) {
+            await collection.drop().catch(() => {});
+            if (!isMissing) {
+              await collection.insertMany([{ _id: 1000 }, { _id: 1001 }]);
+              await collection.createIndex({ x: 1 });
+            }
+            const writer = ['tableWriter', { connection, pureName: 'replaced', ...props }];
+            const { error } = await runner.run({ reader: jsonl('replaced.jsonl', imported), writer, options });
+            assert.equal(error, null);
+            const isKept = !isMissing && !props.dropIfExists && !props.truncate;
+            assert.equal(await collection.countDocuments(), imported.length + (isKept ? 2 : 0));
+            const indexes = await collection.indexes().catch(() => []);
+            assert.equal(indexes.length > 1, !isMissing && !props.dropIfExists);
+          }
+        }
+      }
+    }
   });
 
   test('copy of a query', () =>
@@ -377,37 +402,41 @@ describe('MongoDB copy', { skip }, () => {
     assert.equal(rust.error.message, js.error.message);
   });
 
-  // the JS implementation crashes or inserts an empty list of documents
-  async function importInRust(rows) {
-    const collection = db.collection('rust_only');
-    await collection.deleteMany({});
-    const writer = ['tableWriter', { connection, pureName: 'rust_only' }];
-    const { error } = await runners.rust.run({ reader: jsonl('rust.jsonl', rows), writer, options });
-    return { error, count: await collection.countDocuments() };
+  async function importRows(rows) {
+    const collection = db.collection('imported_rows');
+    const results = {};
+    for (const [name, runner] of Object.entries(runners)) {
+      await collection.deleteMany({});
+      const writer = ['tableWriter', { connection, pureName: 'imported_rows' }];
+      const { error } = await runner.run({ reader: jsonl('rows.jsonl', rows), writer, options });
+      results[name] = { error: error?.message ?? null, count: await collection.countDocuments() };
+    }
+    assert.deepEqual(results.rust, results.js);
+    return results.js;
   }
 
   test('import of rows which fill all batches', async () => {
-    assert.deepEqual(await importInRust(range(202, x => ({ _id: x }))), { error: null, count: 202 });
-    assert.deepEqual(await importInRust([{ __isStreamHeader: true }]), { error: null, count: 0 });
+    assert.deepEqual(await importRows(range(202, x => ({ _id: x }))), { error: null, count: 202 });
+    assert.deepEqual(await importRows([{ __isStreamHeader: true }]), { error: null, count: 0 });
   });
 
   test('import of a value which cannot be converted', async () => {
     const rows = [...range(150, x => ({ _id: x })), { _id: 150, a: { $oid: 'x' } }];
-    const { error, count } = await importInRust(rows);
-    assert.match(error.message, /24 character hex string/);
+    const { error, count } = await importRows(rows);
+    assert.match(error, /24 character hex string/);
     assert.equal(count, 101);
   });
 
   test('import of many rows', async () => {
     const rows = range(25000, x => ({ _id: x, a: { $date: x }, b: { $numberLong: '5' }, text: 'x'.repeat(500) }));
-    assert.deepEqual(await importInRust(rows), { error: null, count: 25000 });
+    assert.deepEqual(await importRows(rows), { error: null, count: 25000 });
   });
 
   test('import of big documents', async () => {
     const rows = range(5, x => ({ _id: x, text: 'x'.repeat(14 * 1024 * 1024) }));
-    assert.deepEqual(await importInRust(rows), { error: null, count: 5 });
-    const { error } = await importInRust([{ _id: 1, text: 'x'.repeat(17 * 1024 * 1024) }]);
-    assert.match(error.message, /Document is larger than the maximum size 16777216/);
+    assert.deepEqual(await importRows(rows), { error: null, count: 5 });
+    const { error } = await importRows([{ _id: 1, text: 'x'.repeat(17 * 1024 * 1024) }]);
+    assert.match(error, /Document is larger than the maximum size 16777216/);
   });
 
   test('wrong password', { skip: !serverConnection.user && 'MONGO_USER is not set' }, async () => {

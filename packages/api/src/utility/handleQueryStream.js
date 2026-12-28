@@ -11,6 +11,9 @@ const { enrichQueryResultColumns } = require('./queryResultMetadata');
 
 const logger = getLogger('handleQueryStream');
 
+/** Minimal time between messages about loaded rows in milliseconds */
+const STATS_INTERVAL = 100;
+
 class QueryStreamTableWriter {
   constructor(sesid = undefined) {
     this.currentRowCount = 0;
@@ -18,6 +21,8 @@ class QueryStreamTableWriter {
     this.initializedFile = false;
     this.sesid = sesid;
     this.started = new Date().getTime();
+    this.plannedStats = null;
+    this.lastStatsTime = 0;
   }
 
   initializeFromQuery(structure, resultIndex, chartDefinition, autoDetectCharts = false, options = {}) {
@@ -64,12 +69,13 @@ class QueryStreamTableWriter {
     this.currentRowCount += 1;
 
     if (!this.plannedStats) {
-      this.plannedStats = true;
-      process.nextTick(() => {
-        if (this.currentStream) this.currentStream.uncork();
-        process.nextTick(() => this.writeCurrentStats(false, true));
-        this.plannedStats = false;
-      });
+      // some drivers send every row separately
+      const delay = Math.max(0, this.lastStatsTime + STATS_INTERVAL - Date.now());
+      this.plannedStats = setTimeout(() => {
+        this.plannedStats = null;
+        this.lastStatsTime = Date.now();
+        this.writeCurrentStats(false, true);
+      }, delay);
     }
   }
 
@@ -104,6 +110,7 @@ class QueryStreamTableWriter {
 
   close(afterClose) {
     if (this.closePromise) return this.closePromise;
+    clearTimeout(this.plannedStats);
     this.closePromise = new Promise(resolve => {
       if (this.currentStream) {
         this.currentStream.end(() => {

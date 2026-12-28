@@ -7,7 +7,7 @@ use std::io::{BufWriter, Write};
 use serde_json::{json, Map, Value};
 
 use super::{is_js_space, js_trim, FormatReader, TextInput};
-use crate::copy::json::{get_property, property_order, template_text, unescape, Fields, UNDEFINED};
+use crate::copy::json::{get_property, property_order, unescape, value_text, Fields, UNDEFINED};
 use crate::copy::readers::{stream_header, Output, OutputResult};
 use crate::copy::writers::{WriteResult, Writer};
 use crate::copy::{is_stream_header, CopyError, Parent};
@@ -411,14 +411,20 @@ impl<'a> XmlWriter<'a> {
                             write!(self.file, "{byte:02X}")?;
                         }
                     }
-                    None => self.file.write_all(template_text(Some(value)).as_bytes())?,
+                    None => {
+                        let number = ["$decimal", "$bigint"]
+                            .iter()
+                            .find_map(|x| get_property(value, x).filter(|x| *x != b"null"));
+                        let text = value_text(number.unwrap_or(value));
+                        write_escaped(&mut self.file, text.as_bytes())?;
+                    }
                 },
                 DATE_MARK => {
                     let text = self.conversions.texts.get(value);
                     self.file
                         .write_all(text.map_or(&b"Invalid Date"[..], |x| x.as_bytes()))?;
                 }
-                _ => write_escaped(&mut self.file, template_text(Some(value)).as_bytes())?,
+                _ => write_escaped(&mut self.file, value_text(value).as_bytes())?,
             }
             writeln!(self.file, "</{key}>")?;
         }
@@ -484,7 +490,7 @@ fn write_escaped(out: &mut impl Write, text: &[u8]) -> std::io::Result<()> {
 fn binary_value(token: &[u8]) -> Result<Option<Vec<u8>>, CopyError> {
     let encoded = get_property(token, "$binary").and_then(|x| get_property(x, "base64"));
     match encoded.unwrap_or(UNDEFINED) {
-        b"undefined" | b"null" | b"false" | b"0" | b"\"\"" => Ok(None),
+        b"undefined" | b"null" | b"false" | b"0" => Ok(None),
         text if text[0] == b'"' => Ok(Some(decode_base64(unescape(text).as_bytes()))),
         _ => Err(CopyError::text("DBGM-00000 Invalid binary value")),
     }

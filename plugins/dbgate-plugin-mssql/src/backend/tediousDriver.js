@@ -163,8 +163,8 @@ async function tediousReadQuery(dbhan, sql, structure) {
   let currentColumns = [];
 
   const request = new tedious.Request(sql, (err, rowCount) => {
-    if (err) console.error(err);
-    pass.end();
+    if (err) pass.destroy(err);
+    else pass.end();
   });
   request.on('columnMetadata', function (columns) {
     currentColumns = extractTediousColumns(columns);

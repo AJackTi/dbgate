@@ -549,17 +549,17 @@ impl NameFilter {
         Ok(NameFilter { factors })
     }
 
-    fn matches(&self, value: &Js) -> Res<bool> {
+    /// `token` is JSON of the value.
+    fn matches(&self, value: &Js, token: Option<&str>) -> Res<bool> {
         if self.factors.is_empty() {
             return Ok(true);
         }
-        if !value.is_truthy() {
-            return Ok(false);
-        }
-        let Js::Str(text) = value else {
-            return Err(Unsupported);
+        // port of getSearchedText
+        let text = match value {
+            Js::Undefined | Js::Null => return Ok(false),
+            Js::Obj(_) | Js::Arr(_) => token.unwrap_or_default().to_uppercase(),
+            value => value.text()?.to_uppercase(),
         };
-        let text = text.to_uppercase();
         let has_all = |tokens: &Vec<String>| tokens.iter().all(|x| text.contains(x.as_str()));
         Ok(self.factors.iter().any(has_all))
     }
@@ -589,7 +589,7 @@ impl Values {
         fields.read_line(line)?;
         let token = fields.token(field)?;
         let value = token.map_or(Ok(Js::Undefined), Js::parse)?;
-        if !search.matches(&value)? {
+        if !search.matches(&value, token)? {
             return Ok(());
         }
         let key = match &value {

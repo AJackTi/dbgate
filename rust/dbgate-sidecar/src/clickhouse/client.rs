@@ -18,6 +18,8 @@ pub struct Client {
     path: String,
     /// Settings, database and session, they are sent with all queries.
     parameters: Vec<(String, String)>,
+    /// Limit for the next queries in seconds
+    pub max_execution_time: Option<i64>,
 }
 
 /// Lines of a response in the order in which they are received.
@@ -175,6 +177,7 @@ impl Client {
             http: HttpClient::new(endpoint),
             path: text(options, "path").to_string(),
             parameters,
+            max_execution_time: None,
         }
     }
 
@@ -187,7 +190,9 @@ impl Client {
     ) -> Result<Head, DbError> {
         let mut path = format!("{}?query_id={}", self.path, uuid::Uuid::new_v4());
         let common = self.parameters.iter().map(|x| (x.0.as_str(), x.1.as_str()));
-        for (name, value) in common.chain(insert_sql.map(|x| ("query", x))) {
+        let limit = self.max_execution_time.map(|x| x.to_string());
+        let limit = limit.as_deref().map(|x| ("max_execution_time", x));
+        for (name, value) in common.chain(limit).chain(insert_sql.map(|x| ("query", x))) {
             path.push('&');
             encode_parameter(&mut path, name);
             path.push('=');

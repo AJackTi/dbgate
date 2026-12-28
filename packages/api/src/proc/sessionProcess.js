@@ -80,6 +80,17 @@ async function handleStopProfiler({ jslid }) {
   currentProfiler = null;
 }
 
+function sendError(err) {
+  process.send({
+    msgtype: 'info',
+    info: {
+      message: extractErrorMessage(err),
+      severity: 'error',
+      time: new Date(),
+    },
+  });
+}
+
 async function handleSetIsolationLevel({ level }) {
   lastActivity = new Date().getTime();
 
@@ -107,6 +118,9 @@ async function handleSetIsolationLevel({ level }) {
   try {
     await driver.setTransactionIsolationLevel(dbhan, level);
     process.send({ msgtype: 'done', controlCommand: 'setIsolationLevel' });
+  } catch (err) {
+    sendError(err);
+    process.send({ msgtype: 'done', skipFinishedMessage: true });
   } finally {
     executingScripts--;
   }
@@ -147,6 +161,9 @@ async function handleExecuteControlCommand({ command }) {
     }
     await driver.query(dbhan, dmp.s, { discardResult: true });
     process.send({ msgtype: 'done', controlCommand: command });
+  } catch (err) {
+    sendError(err);
+    process.send({ msgtype: 'done', skipFinishedMessage: true });
   } finally {
     executingScripts--;
   }
@@ -259,7 +276,15 @@ async function handleExecuteReader({ jslid, sql, fileName }) {
   const writer = new QueryStreamTableWriter();
   writer.initializeFromReader(jslid);
 
-  const reader = await driver.readQuery(dbhan, sql);
+  let reader;
+  try {
+    reader = await driver.readQuery(dbhan, sql);
+  } catch (err) {
+    sendError(err);
+    await writer.close();
+    process.send({ msgtype: 'done' });
+    return;
+  }
 
   let isFinished = false;
   const finishReader = () => {
@@ -275,14 +300,7 @@ async function handleExecuteReader({ jslid, sql, fileName }) {
     writer.rowFromReader(data);
   });
   reader.on('error', err => {
-    process.send({
-      msgtype: 'info',
-      info: {
-        message: extractErrorMessage(err),
-        severity: 'error',
-        time: new Date(),
-      },
-    });
+    sendError(err);
     finishReader();
   });
   reader.on('end', finishReader);

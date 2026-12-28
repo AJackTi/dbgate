@@ -88,10 +88,17 @@ function isSupportedConnection(processName, connection) {
     !(
       connection.engine == ORACLE_ENGINE &&
       (connection.authType == 'thick' ||
+        connection.useSsl ||
         connection.serviceNameType == 'sid' ||
         process.env.ORA_EDITION ||
         process.env.ORA_DEBUG_JDWP ||
         process.env.ORA_SDTZ)
+    ) &&
+    // these databases don't have read-only sessions, commands are refused by the JS process
+    !(
+      connection.isReadOnly &&
+      processName != 'copyProcess' &&
+      [MSSQL_ENGINE, ORACLE_ENGINE].includes(connection.engine)
     ) &&
     // charts are computed from query results in the session process
     !(processName == 'sessionProcess' && isProApp())

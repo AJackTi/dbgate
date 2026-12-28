@@ -29,31 +29,39 @@ function createBulkInsertStream(driver, stream, dbhan, name, options) {
     writable.buffer.push(EJSON.deserialize(row));
   };
 
+  /** Drops or truncates the collection, only the first call does something. */
   writable.checkStructure = async () => {
+    if (writable.wasStructureChecked) return;
+    writable.wasStructureChecked = true;
     try {
       if (options.dropIfExists) {
         logger.info(`DBGM-00137 Dropping collection ${collectionName}`);
-        await db.collection(collectionName).drop();
-      }
-      if (options.truncate) {
+        await db
+          .collection(collectionName)
+          .drop()
+          .catch((err) => {
+            if (err.codeName != 'NamespaceNotFound') throw err;
+          });
+      } else if (options.truncate) {
         logger.info(`DBGM-00138 Truncating collection ${collectionName}`);
         await db.collection(collectionName).deleteMany({});
       }
     } catch (err) {
       logger.error(extractErrorLogData(err), 'DBGM-00139 Error during preparing mongo bulk insert collection, stopped');
-      writable.destroy(err);
+      throw err;
     }
   };
 
   writable.send = async () => {
+    const rows = writable.buffer;
+    writable.buffer = [];
+    // empty list of documents is refused by the driver
+    if (rows.length == 0) return;
     try {
-      const rows = writable.buffer;
-      writable.buffer = [];
-
       await db.collection(collectionName).insertMany(rows);
     } catch (err) {
       logger.error(extractErrorLogData(err), 'DBGM-00197 Error bulk insert collection, stopped');
-      writable.destroy(err);
+      throw err;
     }
   };
 
@@ -63,15 +71,23 @@ function createBulkInsertStream(driver, stream, dbhan, name, options) {
     }
   };
 
-  writable._write = async (chunk, encoding, callback) => {
-    writable.addRow(chunk);
+  const writeRow = async (row) => {
+    await writable.checkStructure();
+    writable.addRow(row);
     await writable.sendIfFull();
-    callback();
   };
 
-  writable._final = async (callback) => {
+  writable._write = (chunk, encoding, callback) => {
+    writeRow(chunk).then(() => callback(), callback);
+  };
+
+  const finish = async () => {
+    await writable.checkStructure();
     await writable.send();
-    callback();
+  };
+
+  writable._final = (callback) => {
+    finish().then(() => callback(), callback);
   };
 
   return writable;

@@ -182,9 +182,6 @@ pub trait Driver: Send {
     ) -> Result<(), DbError>;
     /// Query read into a file, only its first result is used.
     fn read(&mut self, sql: &str, handler: &mut dyn ResultHandler) -> Result<(), DbError>;
-    fn reports_reader_errors(&self) -> bool {
-        true
-    }
     /// Line in `sql` where the error is reported.
     fn error_line(&self, sql: &str, err: &DbError) -> Option<u64>;
 

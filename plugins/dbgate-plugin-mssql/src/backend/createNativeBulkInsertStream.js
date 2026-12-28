@@ -1,4 +1,6 @@
-const { createBulkInsertStreamBase } = global.DBGATE_PACKAGES['dbgate-tools'];
+const { createBulkInsertStreamBase, getLogger, extractErrorLogData } = global.DBGATE_PACKAGES['dbgate-tools'];
+
+const logger = getLogger('nativeBulkInsertStream');
 
 function runBulkInsertBatch(dbhan, tableName, writable, rows) {
   return new Promise((resolve, reject) => {
@@ -27,7 +29,14 @@ function createNativeBulkInsertStream(driver, stream, dbhan, name, options) {
     const rows = writable.buffer;
     writable.buffer = [];
 
-    await runBulkInsertBatch(dbhan, fullName, writable, rows);
+    if (rows.length == 0) return;
+    try {
+      await runBulkInsertBatch(dbhan, fullName, writable, rows);
+      writable.rowsReporter.add(rows.length);
+    } catch (err) {
+      logger.error(extractErrorLogData(err), 'DBGM-00000 Error during bulk insert, insert stopped');
+      writable.destroy(err);
+    }
   };
 
   return writable;

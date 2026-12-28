@@ -487,37 +487,14 @@ const drivers = driverBases.map((driverBase) => ({
       exprValue = func(db, ObjectId.createFromHexString, BinData);
     }
 
-    const pass = new stream.PassThrough({
+    const serializer = new stream.Transform({
       objectMode: true,
       highWaterMark: 100,
+      transform: (row, encoding, callback) => callback(null, serializeMongoData(row, driverBase)),
     });
 
-    const cursorStream = exprValue.stream();
-
-    cursorStream.on('data', (row) => {
-      pass.write(serializeMongoData(row, driverBase));
-    });
-
-    // propagate error
-    cursorStream.on('error', (err) => {
-      pass.emit('error', err);
-    });
-
-    // Called once the cursor is fully read
-    cursorStream.on('end', () => {
-      pass.emit('end');
-    });
-
-    // exprValue
-    //   .forEach((row) => pass.write(transformMongoData(row)))
-    //   .then(() => {
-    //     pass.end();
-    //     // pass.end(() => {
-    //     //   pass.emit('end');
-    //     // })
-    //   });
-
-    return pass;
+    // error of the cursor is an error of the returned stream
+    return stream.pipeline(exprValue.stream(), serializer, () => {});
     // return directly stream without header row
     // return exprValue.stream();
 

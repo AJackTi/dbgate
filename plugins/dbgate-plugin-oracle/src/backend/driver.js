@@ -1,5 +1,6 @@
 const _ = require('lodash');
 const stream = require('stream');
+const tls = require('tls');
 
 const driverBase = require('../frontend/driver');
 const Analyser = require('./Analyser');
@@ -54,6 +55,38 @@ function modifyRow(row, columns) {
   return row;
 }
 
+function createConnectString({ server, port, serviceName, serviceNameType, ssl }) {
+  if (serviceName && serviceNameType == 'sid') {
+    const address = `(PROTOCOL=${ssl ? 'TCPS' : 'TCP'})(HOST=${server})(PORT=${port || 1521})`;
+    return `(DESCRIPTION=(ADDRESS=${address})(CONNECT_DATA=(SID=${serviceName})))`;
+  }
+  return `${ssl ? 'tcps://' : ''}${server}:${port || 1521}${serviceName ? `/${serviceName}` : ''}`;
+}
+
+/** Certificate authority of the server, the driver has an option only for a wallet with a client certificate. */
+function trustCertificate(ca) {
+  if (!tls.setDefaultCACertificates) {
+    throw new Error('DBGM-00000 CA certificate without a client certificate requires Node.js 22.19, 24.5 or newer');
+  }
+  // every connection has its own process, the certificate is not used by the API server
+  const certificates = tls.getCACertificates('default');
+  if (!certificates.includes(ca)) tls.setDefaultCACertificates([...certificates, ca]);
+}
+
+/** The certificate of the server is always verified by the driver, only the check of its host name is optional. */
+function getSslOptions({ ca, cert, key, password, rejectUnauthorized }, isThick) {
+  const options = { sslServerDNMatch: !!rejectUnauthorized };
+  // the instant client reads certificates only from its wallet
+  if (isThick) return options;
+  if (cert || key) {
+    options.walletContent = [key, cert, ...(ca ? [ca] : tls.rootCertificates)].filter(x => x).join('\n');
+    if (password) options.walletPassword = password;
+  } else if (ca) {
+    trustCertificate(ca.toString());
+  }
+  return options;
+}
+
 let oracleClientInitialized = false;
 
 /** @type {import('dbgate-types').EngineDriver} */
@@ -83,18 +116,13 @@ const driver = {
       oracledb.initOracleClient({ libDir: clientLibraryPath || process.env.ORACLE_INSTANT_CLIENT });
       oracleClientInitialized = true;
     }
-    client = await oracledb.getConnection({
+    const client = await oracledb.getConnection({
       user,
       password,
       connectString: useDatabaseUrl
         ? databaseUrl
-        : serviceName
-        ? serviceNameType == 'sid'
-          ? `(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=${server})(PORT=${
-              port || 1521
-            }))(CONNECT_DATA=(SID=${serviceName})))`
-          : `${server}:${port || 1521}/${serviceName}`
-        : `${server}:${port || 1521}`,
+        : createConnectString({ server, port, serviceName, serviceNameType, ssl }),
+      ...(ssl && getSslOptions(ssl, authType == 'thick')),
     });
     if (database) {
       await client.execute(`ALTER SESSION SET CURRENT_SCHEMA = ${database}`);
@@ -159,6 +187,7 @@ const driver = {
       // const consumeStream = new Promise((resolve, reject) => {
       let rowcount = 0;
       let wasHeader = false;
+      let columns = null;
 
       query.on('metadata', row => {
         // console.log('metadata', row);
@@ -351,8 +380,7 @@ const driver = {
     });
 
     query.on('error', error => {
-      console.error(error);
-      pass.end();
+      pass.destroy(error);
     });
 
     //client.query(query);

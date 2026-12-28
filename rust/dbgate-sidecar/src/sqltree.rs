@@ -184,10 +184,11 @@ impl Dumper {
                 Some("date") => "TO_DATE",
                 _ => return self.put_value(value),
             };
-            self.put(&format!(
-                "{function}('{}', 'YYYY-MM-DD\"T\"HH24:MI:SS')",
-                template_text(value)
-            ));
+            if value.is_null() {
+                return self.put_value(value);
+            }
+            let text = self.dialect.quote_string(&template_text(value));
+            self.put(&format!("{function}({text}, 'YYYY-MM-DD\"T\"HH24:MI:SS')"));
             return Ok(());
         }
         let is_date = data_type

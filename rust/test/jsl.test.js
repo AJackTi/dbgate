@@ -333,7 +333,6 @@ test('pages', async () => {
 });
 
 test('sorting', async () => {
-  // single run of 50 000 rows in JS, where the result of JS is deterministic
   const file = createFile([header, ...bigRows]);
   const requests = [];
   for (const uniqueName of Object.keys(bigRows[0]).concat('unknown')) {
@@ -370,7 +369,6 @@ test('sorting of random files', async () => {
 test('sorting of more runs', async () => {
   const rows = Array.from({ length: 130000 }, (_, id) => ({ id, a: (id * 7919) % 130003, b: id % 10 }));
   const file = createFile([header, ...rows]);
-  // order of equal rows is random in JS, when there are more runs
   await compareRequests(file, [
     ['getRows', 0, 130000, null, [{ uniqueName: 'a', order: 'DESC' }]],
     [
@@ -522,14 +520,19 @@ test('field values', async () => {
     ['loadFieldValues', 'unicode', 'ŽLUŤ abc'],
     ['loadFieldValues', 'unicode', 'nothing'],
     ['loadFieldValues', 'unknown', 'nothing'],
+    ['loadFieldValues', 'id', '123'],
+    ['loadFieldValues', 'mixed', 'a'],
+    ['loadFieldValues', 'mixed', '1'],
   ]);
-  // only capitals are found and numbers cannot be searched
+  const js = new JsDatastore(file);
+  assert.ok((await js.loadFieldValues('id', '123')).some(x => x.value == 1234));
+  await js.dispose();
+  // only capitals are found
   const requests = [
     ['loadFieldValues', 'text', 'T'],
-    ['loadFieldValues', 'id', '1'],
     ['loadFieldValues', 'toString'],
   ];
-  await compareRequests(file, requests, { fallbacks: 3 });
+  await compareRequests(file, requests, { fallbacks: 2 });
 });
 
 test('growing file', async () => {
@@ -559,10 +562,9 @@ test('growing file', async () => {
     ]) {
       assert.deepEqual(await rust.getRows(...args), await js.getRows(...args), `step ${step} ${JSON.stringify(args)}`);
     }
-    // sorted copy is never updated in JS
-    const fresh = new JsDatastore(file);
-    assert.deepEqual(await rust.getRows(0, 10000, null, sort), await fresh.getRows(0, 10000, null, sort));
-    await fresh.dispose();
+    const sorted = await js.getRows(0, 10000, null, sort);
+    assert.equal(sorted.length, written);
+    assert.deepEqual(await rust.getRows(0, 10000, null, sort), sorted);
   }
   assert.equal(rust.fallbacks, 0);
   await js.dispose();
