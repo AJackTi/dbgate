@@ -195,6 +195,7 @@ dependencies = [
  "chrono",
  "encoding_rs",
  "fallible-iterator",
+ "memchr",
  "postgres-protocol",
  "regex-lite",
  "rsa",

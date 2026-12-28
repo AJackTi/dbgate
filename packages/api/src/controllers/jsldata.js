@@ -1,4 +1,4 @@
-const { filterName, getLogger, extractErrorLogData } = require('dbgate-tools');
+const { getLogger, extractErrorLogData } = require('dbgate-tools');
 const logger = getLogger('jsldata');
 const fs = require('fs');
 const lineReader = require('line-reader');
@@ -177,16 +177,7 @@ module.exports = {
   loadFieldValues_meta: true,
   async loadFieldValues({ jslid, field, search, formatterFunction }, req) {
     if (!canAccessJslid(jslid, req)) return [];
-    const res = new Set();
-    await datastoreCache.use(jslid, formatterFunction, datastore =>
-      datastore.enumRows(row => {
-        if (!filterName(search, row[field])) return true;
-        res.add(row[field]);
-        return res.size < 100;
-      })
-    );
-    // @ts-ignore
-    return [...res].map(value => ({ value }));
+    return datastoreCache.use(jslid, formatterFunction, datastore => datastore.loadFieldValues(field, search));
   },
 
   // The stats event goes only to the stream that owns the query (ownerKey: socket.sessionOwnerKey).
