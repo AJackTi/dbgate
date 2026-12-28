@@ -10,6 +10,7 @@ const { jsldir } = require('./directories');
 const LineReader = require('./LineReader');
 const { sortFile } = require('./externalSort');
 const { requestJsl, closeJsl } = require('./rustJsl');
+const { getRustSidecarPath } = require('./rustSidecarPath');
 
 const logger = getLogger('JsonLinesDatastore');
 
@@ -254,7 +255,7 @@ class JsonLinesDatastore {
   }
 
   _canUseNative() {
-    return !!process.env.DBGATE_RUST_SIDECAR && !!this.file;
+    return !!getRustSidecarPath() && !!this.file;
   }
 
   // Returns null, when the request has to be processed in JS

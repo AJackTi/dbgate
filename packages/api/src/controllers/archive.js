@@ -246,7 +246,7 @@ module.exports = {
     }
 
     const tmpchangedFilePath = path.join(resolveArchiveFolder(folder), `${file}-${crypto.randomUUID()}.jsonl`);
-    if (!(await modifyJslFile(changedFilePath, tmpchangedFilePath, changeSet))) {
+    if (mergedRows || !(await modifyJslFile(changedFilePath, tmpchangedFilePath, changeSet))) {
       const reader = await dbgateApi.modifyJsonLinesReader({
         fileName: changedFilePath,
         changeSet,

@@ -46,7 +46,7 @@ jobs:
         run: |
           cd rust
           cargo build --release --locked
-          node --test --test-force-exit test/sqltree.test.js test/sqlite.test.js
+          node --test --test-force-exit test/sqltree.test.js test/sqlite.test.js test/jsl.test.js
   all-tests:
     runs-on: ubuntu-latest
     steps:

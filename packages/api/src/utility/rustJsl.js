@@ -4,6 +4,7 @@ const { spawn } = require('child_process');
 const { getLogger, extractErrorLogData } = require('dbgate-tools');
 
 const { readMessages } = require('./rustSidecar');
+const { getRustSidecarPath } = require('./rustSidecarPath');
 
 const logger = getLogger('rustJsl');
 
@@ -17,7 +18,10 @@ let lastMsgid = 0;
 class JslProcess {
   constructor() {
     this.requests = new Map();
-    this.child = spawn(process.env.DBGATE_RUST_SIDECAR, ['jslProcess'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    this.child = spawn(getRustSidecarPath(), ['jslProcess'], {
+      stdio: ['pipe', 'pipe', 'inherit'],
+      windowsHide: true,
+    });
     this.setReferenced(false);
     // failed write is followed by close
     this.child.stdin.on('error', err => logger.debug(extractErrorLogData(err), 'DBGM-00000 Rust sidecar input closed'));
@@ -77,7 +81,7 @@ class JslProcess {
  * @returns {Promise<any>}
  */
 async function requestJsl(message) {
-  if (!process.env.DBGATE_RUST_SIDECAR || failureCount >= MAX_FAILURES) return null;
+  if (!getRustSidecarPath() || failureCount >= MAX_FAILURES) return null;
   try {
     if (!runningProcess) runningProcess = new JslProcess();
     return await runningProcess.request(message);

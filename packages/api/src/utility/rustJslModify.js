@@ -3,6 +3,7 @@ const fs = require('fs');
 const _ = require('lodash');
 const { removeTablePairingId } = require('dbgate-tools');
 const { requestJsl, closeJsl } = require('./rustJsl');
+const { getRustSidecarPath } = require('./rustSidecarPath');
 
 function isSupportedChangeSet(changeSet) {
   const { inserts, updates, deletes, dataUpdateCommands } = changeSet || {};
@@ -30,7 +31,7 @@ function getChangedRow(row, isDeleted, update) {
  * @returns {Promise<boolean>}
  */
 async function modifyJslFile(fileName, targetFile, changeSet) {
-  if (!process.env.DBGATE_RUST_SIDECAR || !isSupportedChangeSet(changeSet)) return false;
+  if (!getRustSidecarPath() || !isSupportedChangeSet(changeSet)) return false;
   try {
     const target = fs.existsSync(targetFile) ? fs.realpathSync(targetFile) : null;
     if (target && target == fs.realpathSync(fileName)) return false;
