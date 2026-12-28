@@ -6,6 +6,7 @@ const { pick } = require('stream-json/filters/pick.js');
 const { streamArray } = require('stream-json/streamers/stream-array.js');
 const { streamObject } = require('stream-json/streamers/stream-object.js');
 const download = require('./download');
+const { nativeCopyReader } = require('../utility/rustCopy');
 
 const logger = getLogger('jsonReader');
 
@@ -65,11 +66,15 @@ async function jsonReader({
   logger.info(`DBGM-00056 Reading file ${fileName}`);
 
   const downloadedFile = await download(fileName);
-  const fileStream = fs.createReadStream(
-    downloadedFile,
-    // @ts-ignore
-    encoding
+  const openStreams = () => createStreams({ downloadedFile, jsonStyle, keyField, rootField, encoding, limitRows });
+  return nativeCopyReader(
+    { type: 'json', fileName: downloadedFile, jsonStyle, keyField, rootField, encoding, limitRows },
+    openStreams
   );
+}
+
+function createStreams({ downloadedFile, jsonStyle, keyField, rootField, encoding, limitRows }) {
+  const fileStream = fs.createReadStream(downloadedFile, encoding);
 
   const parseJsonStream = parserStream();
 

@@ -44,9 +44,10 @@ jobs:
       - name: Comparison with JS implementation
         if: always()
         run: |
+          yarn build:plugins:backend
           cd rust
           cargo build --release --locked
-          node --test --test-force-exit test/sqltree.test.js test/sqlite.test.js test/jsl.test.js
+          node --test --test-force-exit test/sqltree.test.js test/sqlite.test.js test/jsl.test.js test/formats.test.js
   all-tests:
     runs-on: ubuntu-latest
     steps:

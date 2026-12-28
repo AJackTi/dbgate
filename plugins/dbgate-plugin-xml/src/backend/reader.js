@@ -5,6 +5,8 @@ const { getLogger } = global.DBGATE_PACKAGES['dbgate-tools'];
 
 const logger = getLogger('xmlReader');
 
+let dbgateApi;
+
 class ParseStream extends stream.Transform {
   constructor({ itemElementName }) {
     super({ objectMode: true });
@@ -61,12 +63,14 @@ class ParseStream extends stream.Transform {
 async function reader({ fileName, encoding = 'utf-8', itemElementName }) {
   logger.info(`DBGM-00143 Reading file ${fileName}`);
 
-  const fileStream = fs.createReadStream(fileName, encoding);
-  const parser = new ParseStream({ itemElementName });
-
-  return [fileStream, parser];
-  // fileStream.pipe(parser);
-  // return parser;
+  const createStreams = () => [fs.createReadStream(fileName, encoding), new ParseStream({ itemElementName })];
+  // not available in older versions of the API
+  if (!dbgateApi?.nativeCopyReader) return createStreams();
+  return dbgateApi.nativeCopyReader({ type: 'xml', fileName, encoding, itemElementName }, createStreams);
 }
+
+reader.initialize = (dbgateEnv) => {
+  dbgateApi = dbgateEnv.dbgateApi;
+};
 
 module.exports = reader;

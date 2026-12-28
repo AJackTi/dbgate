@@ -15,7 +15,7 @@ use crate::mssql::bulk::{BulkTable, JsConversions};
 use crate::rows::{json_keys, DATE_MARK, OBJECT_MARK};
 use crate::sqltree::{is_truthy, Dialect};
 
-type WriteResult = Result<(), CopyError>;
+pub type WriteResult = Result<(), CopyError>;
 
 const FILE_BUFFER_SIZE: usize = 256 * 1024;
 /// Rows used for finding columns, when they are not in the header
@@ -42,6 +42,10 @@ pub trait Writer {
     /// Stream always starts with a header containing columns.
     fn requires_columns(&self) -> bool {
         false
+    }
+    /// Sent to the parent process after finishing.
+    fn result(&self) -> Option<Value> {
+        None
     }
 }
 

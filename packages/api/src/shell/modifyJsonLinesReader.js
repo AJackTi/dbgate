@@ -3,6 +3,7 @@ const _ = require('lodash');
 const stream = require('stream');
 const { createLineStream } = require('../utility/lineStream');
 const { getLogger, processJsonDataUpdateCommands, removeTablePairingId } = require('dbgate-tools');
+const { nativeCopyReader } = require('../utility/rustCopy');
 const logger = getLogger('modifyJsonLinesReader');
 const stableStringify = require('json-stable-stringify');
 
@@ -134,16 +135,19 @@ async function modifyJsonLinesReader({
 }) {
   logger.info(`DBGM-00060 Reading file ${fileName} with change set`);
 
-  const fileStream = fs.createReadStream(
-    fileName,
-    // @ts-ignore
-    encoding
+  return nativeCopyReader(
+    { type: 'changes', fileName, encoding, limitRows, changeSet, mergedRows, mergeKey, mergeMode },
+    () => {
+      const fileStream = fs.createReadStream(
+        fileName,
+        // @ts-ignore
+        encoding
+      );
+      const liner = createLineStream(fileStream);
+      const parser = new ParseStream({ limitRows, changeSet, mergedRows, mergeKey, mergeMode });
+      return [liner, parser];
+    }
   );
-  const liner = createLineStream(fileStream);
-  const parser = new ParseStream({ limitRows, changeSet, mergedRows, mergeKey, mergeMode });
-  return [liner, parser];
-  // liner.pipe(parser);
-  // return parser;
 }
 
 module.exports = modifyJsonLinesReader;

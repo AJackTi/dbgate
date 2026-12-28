@@ -2,6 +2,7 @@
 //! Started by packages/api/src/utility/rustCopy.js.
 
 mod csv;
+mod formats;
 pub mod json;
 mod readers;
 pub mod sql;
@@ -39,6 +40,8 @@ pub enum CopyError {
     Message(Map<String, Value>),
     /// Message is created by the parent process from the line, so it is the same as from JSON.parse
     InvalidJson(Option<String>),
+    /// The same for a part of a JSON document, the message is from the library used by jsonReader
+    InvalidJsonDocument(String),
     /// Copying has to be done by the JS implementation, nothing was written yet
     Unsupported(String),
     /// Caused by an error in the other thread
@@ -187,7 +190,7 @@ fn open_reader(options: &Value) -> Result<Reader, CopyError> {
             has_header: options["header"] == json!(true),
             limit_rows,
         },
-        other => return Err(CopyError::Unsupported(format!("reader {other}"))),
+        other => Reader::Format(formats::open_reader(other, options)?),
     })
 }
 
@@ -220,7 +223,7 @@ fn open_writer<'a>(
             }
         }
         "collection" => Box::new(CollectionWriter::new(options, parent)?),
-        other => return Err(CopyError::Unsupported(format!("writer {other}"))),
+        other => formats::open_writer(other, options, parent)?,
     })
 }
 
@@ -324,10 +327,18 @@ fn copy(options: &Value, parent: &mut Parent) -> Result<(), CopyError> {
         && writer_options["jsonStyle"] != "object";
     rows::keep_js_values(!is_json);
 
+    let mut reader_options = reader_options.clone();
+    reader_options["omitUndefined"] = json!(matches!(
+        writer_options["type"].as_str(),
+        Some("json" | "jsonl")
+    ));
+    let reader_options = &reader_options;
+
     let reader = open_reader(reader_options)?;
     let mut writer = open_writer(writer_options, parent)?;
     // rows of other sources can be also headers, eg. when files were concatenated
     let can_contain_headers = reader_options["type"] == "jsonl"
+        || formats::can_contain_headers(reader_options)
         || reader_options["connection"]["engine"] == mssql::driver::ENGINE;
 
     let waits_for_reader = needs_finished_reader(reader_options, writer_options)?;
@@ -365,6 +376,9 @@ fn copy(options: &Value, parent: &mut Parent) -> Result<(), CopyError> {
             Message::Error(err) => return Err(err),
             Message::End => {
                 writer.finish()?;
+                if let Some(result) = writer.result() {
+                    ipc::send(json!({ "msgtype": "copyResult", "result": result }));
+                }
                 progress.send(writer.as_ref());
                 return Ok(());
             }
@@ -383,6 +397,9 @@ pub fn run(messages: Receiver<Value>) {
         Ok(()) => json!({ "msgtype": "copyFinished" }),
         Err(CopyError::Message(error)) => json!({ "msgtype": "copyError", "error": error }),
         Err(CopyError::InvalidJson(line)) => json!({ "msgtype": "copyError", "invalidJson": line }),
+        Err(CopyError::InvalidJsonDocument(text)) => {
+            json!({ "msgtype": "copyError", "invalidJsonDocument": text })
+        }
         Err(CopyError::Unsupported(reason)) => {
             json!({ "msgtype": "sidecarUnsupported", "reason": reason })
         }
