@@ -64,7 +64,13 @@ jobs:
         run: |
           yarn install
           yarn predist
-          npx electron-builder --publish never ${{ matrix.targets }}
+          yarn electron-builder --publish never ${{ matrix.targets }}
+      - name: Test the app (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a node common/testDesktopApp.js
+      - name: Test the app
+        if: runner.os != 'Linux'
+        run: node common/testDesktopApp.js
       - uses: actions/upload-artifact@v4
         with:
           name: dbgate-${{ runner.os }}
