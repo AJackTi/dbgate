@@ -117,7 +117,7 @@ fn parse_attributes(text: &str) -> Properties {
     let mut res = Properties::default();
     let mut rest = text;
     while let Some(start) = rest.find(is_js_space) {
-        rest = rest[start..].trim_start_matches(|x| is_js_space(x));
+        rest = rest[start..].trim_start_matches(is_js_space);
         let length = rest
             .find(|x| !is_name_character(x))
             .filter(|x| *x > 0 && rest[*x..].starts_with("=\""));

@@ -213,7 +213,7 @@ fn unescape_xml(text: &str, is_binary: bool) -> XlsxResult<String> {
     let mut res = String::new();
     let mut rest = decoded.as_str();
     while let Some(index) = rest.find('_') {
-        let code = match rest[index..].as_bytes() {
+        let code = match &rest.as_bytes()[index..] {
             [b'_', b'x' | b'X', digits @ ..] if digits.get(4) == Some(&b'_') => {
                 std::str::from_utf8(&digits[..4])
                     .ok()
@@ -731,8 +731,8 @@ impl XlsxReader {
         output: &mut Output,
     ) -> Result<Columns, CopyError> {
         let first_column = range.start.1;
-        let columns = first_column..=range.end.1;
-        let last = columns.filter(|x| cells.get(*x).is_some()).last();
+        let mut columns = first_column..=range.end.1;
+        let last = columns.rfind(|x| cells.get(*x).is_some());
         let mut names: Vec<String> = vec![];
         for column in first_column..=last.unwrap_or(first_column) {
             let token = cells.get(column).filter(|x| x[0] == b'"');
@@ -792,7 +792,7 @@ impl FormatReader for XlsxReader {
         let mut range = sheet.range;
         if range.is_none() && has_rows {
             sheet.for_each_row(|_, _| Ok(true))?;
-            range = Some(sheet.guess.range).filter(|_| !sheet.guess.is_empty);
+            range = (!sheet.guess.is_empty).then_some(sheet.guess.range);
             sheet = workbook.sheet()?;
             has_rows = sheet.read_start()?;
         }

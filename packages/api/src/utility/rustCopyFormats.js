@@ -40,7 +40,9 @@ const isSupportedReader = {
     if (!isUtf8(options) || !isLimit(options)) return false;
     if (changeSet) return isSupportedChangeSet(changeSet);
     if (!mergedRows || !mergeKey) return true;
-    return mergeMode != 'merge' && _.isArray(mergedRows) && mergedRows.every(_.isPlainObject) && isJsonValue(mergedRows);
+    return (
+      mergeMode != 'merge' && _.isArray(mergedRows) && mergedRows.every(_.isPlainObject) && isJsonValue(mergedRows)
+    );
   },
 };
 
@@ -77,7 +79,12 @@ async function getFormatReader(options) {
   }
 }
 
-/** Fails with the same error as jsonReader, `text` is a part of the document. */
+/**
+ * Fails with the same error as jsonReader.
+ *
+ * @param {string} text - part of the document
+ * @returns {Promise<never>}
+ */
 async function checkJsonDocument(text) {
   await stream.promises.pipeline(
     stream.Readable.from([text]),

@@ -705,7 +705,10 @@ describe('XLSX reader', () => {
       // the JS implementation is used from now, when the workbook is already loaded
       await run(fileName, { skipHeaderRows: 5 }, { refusals: 1, checkMessages: false });
     }
-    await run(save(createBook([[], [null, null, 'a', 'b'], [1, 2, 3, 4]])));
+    const position = [undefined, undefined];
+    await run(save(createBook([[], [...position, 'a', 'b'], [...position, 3, 4]])));
+    // columns without names
+    await run(save(createBook([[], [null, null, 'a', 'b'], [1, 2, 3, 4]])), {}, { refusals: 1 });
     await run(save(createBook([['x'], ['a', 'b'], [1, 2]])), { skipHeaderRows: '1' });
   });
 

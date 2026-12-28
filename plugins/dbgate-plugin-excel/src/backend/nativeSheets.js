@@ -71,7 +71,7 @@ function copyFile(source, target) {
   const input = fs.openSync(source, 'r');
   try {
     const buffer = Buffer.allocUnsafe(COPY_BUFFER_SIZE);
-    for (let length; (length = fs.readSync(input, buffer)) > 0; ) fs.writeFileSync(target, buffer.subarray(0, length));
+    for (let length; (length = fs.readSync(input, buffer)) > 0;) fs.writeFileSync(target, buffer.subarray(0, length));
   } finally {
     fs.closeSync(input);
   }

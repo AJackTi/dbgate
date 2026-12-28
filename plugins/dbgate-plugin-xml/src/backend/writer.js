@@ -29,30 +29,15 @@ class StringifyStream extends stream.Transform {
     this.itemElementName = itemElementName || 'row';
     this.rootElementName = rootElementName || 'root';
 
-    this.startElement(this.rootElementName);
-    this.push('\n');
-  }
-
-  startElement(element) {
-    this.push('<');
-    this.push(element);
-    this.push('>');
-  }
-
-  endElement(element) {
-    this.push('</');
-    this.push(element);
-    this.push('>\n');
+    this.push(`<${this.rootElementName}>\n`);
   }
 
   elementValue(element, value) {
-    this.startElement(element);
     if (value?.$binary?.base64) {
       const buffer = Buffer.from(value.$binary.base64, 'base64');
-      value = '0x' +buffer.toString('hex').toUpperCase();
+      value = '0x' + buffer.toString('hex').toUpperCase();
     }
-    this.push(escapeXml(`${value}`));
-    this.endElement(element);
+    return `<${element}>${escapeXml(`${value}`)}</${element}>\n`;
   }
 
   _transform(chunk, encoding, done) {
@@ -60,17 +45,17 @@ class StringifyStream extends stream.Transform {
       done();
       return;
     }
-    this.startElement(this.itemElementName);
-    this.push('\n');
+    // more calls of push would be much slower
+    let xml = `<${this.itemElementName}>\n`;
     for (const key of Object.keys(chunk)) {
-      this.elementValue(key, chunk[key]);
+      xml += this.elementValue(key, chunk[key]);
     }
-    this.endElement(this.itemElementName);
+    this.push(`${xml}</${this.itemElementName}>\n`);
     done();
   }
 
   _final(callback) {
-    this.endElement(this.rootElementName);
+    this.push(`</${this.rootElementName}>\n`);
     callback();
   }
 }
