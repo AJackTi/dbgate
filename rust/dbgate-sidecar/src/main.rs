@@ -4,6 +4,7 @@
 mod copy;
 mod database;
 mod db;
+mod grid;
 mod ipc;
 mod jsl;
 mod mssql;
@@ -51,6 +52,7 @@ fn main() {
                 _ => sqltree::Dialect::Postgres,
             })
         }
+        "jslProcess" => return grid::run(),
         "--version" => return println!("{}", env!("CARGO_PKG_VERSION")),
         other => {
             eprintln!("Unknown process: {other}");

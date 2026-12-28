@@ -5,10 +5,11 @@ const AsyncLock = require('async-lock');
 const lock = new AsyncLock();
 const stableStringify = require('json-stable-stringify');
 const { evaluateCondition } = require('dbgate-sqltree');
-const { getLogger, extractErrorLogData } = require('dbgate-tools');
+const { filterName, getLogger, extractErrorLogData } = require('dbgate-tools');
 const { jsldir } = require('./directories');
 const LineReader = require('./LineReader');
 const { sortFile } = require('./externalSort');
+const { requestJsl, closeJsl } = require('./rustJsl');
 
 const logger = getLogger('JsonLinesDatastore');
 
@@ -33,6 +34,10 @@ class JsonLinesDatastore {
     this.sortPromises = {};
     // every path this datastore has created in jsldir(), for cleanup in dispose()
     this.generatedFiles = new Set();
+    // used only by the Rust sidecar
+    this.nativeId = null;
+    this.nativeSortFiles = {};
+    this.isAppended = false;
   }
 
   static async sortFile(infile, outfile, sort) {
@@ -57,6 +62,9 @@ class JsonLinesDatastore {
   // them would leave them on disk until the next API restart.
   async dispose() {
     await this._closeReader();
+    if (this.nativeId) closeJsl(this.nativeId);
+    this.nativeId = null;
+    this.nativeSortFiles = {};
     const generatedFiles = [...this.generatedFiles];
     this.generatedFiles.clear();
     this.sortedFiles = {};
@@ -73,6 +81,8 @@ class JsonLinesDatastore {
 
   async notifyChanged(callback) {
     this.notifyChangedCallback = callback;
+    // file is written by a running query, which only adds new rows
+    this.isAppended = true;
     await lock.acquire('reader', async () => {
       await this._closeReader();
     });
@@ -243,7 +253,70 @@ class JsonLinesDatastore {
     return this.sortPromises[sortKey];
   }
 
+  _canUseNative() {
+    return !!process.env.DBGATE_RUST_SIDECAR && !!this.file;
+  }
+
+  // Returns null, when the request has to be processed in JS
+  async _requestNative(message) {
+    if (!this.nativeId) this.nativeId = crypto.randomUUID();
+    const response = await requestJsl({
+      ...message,
+      datastore: this.nativeId,
+      file: path.resolve(this.file),
+      canAppend: this.isAppended,
+    });
+    return response?.rows;
+  }
+
+  async _getNativeRows(offset, limit, filter, sort) {
+    // filter is evaluated on formatted rows
+    if (!this._canUseNative() || (filter && this.rowFormatter)) return null;
+    let sortFile = null;
+    if (sort) {
+      // contains only positions of rows, the sidecar creates also a temporary file next to it
+      const sortKey = stableStringify(sort);
+      sortFile = this.nativeSortFiles[sortKey];
+      if (!sortFile) {
+        const baseName = path.join(jsldir(), crypto.randomUUID());
+        sortFile = `${baseName}.sorted`;
+        this.nativeSortFiles[sortKey] = sortFile;
+        this.generatedFiles.add(sortFile);
+        this.generatedFiles.add(`${baseName}.tmp`);
+      }
+    }
+    const rows = await this._requestNative({
+      msgtype: 'getRows',
+      offset,
+      limit,
+      // as a text, so that numbers are parsed in the same way as in rows
+      filter: filter ? JSON.stringify(filter) : null,
+      sort: sort || null,
+      sortFile,
+    });
+    if (!rows || !this.rowFormatter) return rows;
+    const formatted = rows.map(row => this.rowFormatter(row));
+    return formatted.some(row => row == null) ? null : formatted;
+  }
+
+  async loadFieldValues(field, search) {
+    if (this._canUseNative() && !this.rowFormatter && (!search || typeof search == 'string')) {
+      const rows = await this._requestNative({ msgtype: 'loadFieldValues', field, search });
+      if (rows) return rows.map(({ value }) => ({ value }));
+    }
+    const res = new Set();
+    await this.enumRows(row => {
+      if (!filterName(search, row[field])) return true;
+      res.add(row[field]);
+      return res.size < 100;
+    });
+    // @ts-ignore
+    return [...res].map(value => ({ value }));
+  }
+
   async getRows(offset, limit, filter, sort) {
+    const nativeRows = await this._getNativeRows(offset, limit, filter, sort);
+    if (nativeRows) return nativeRows;
     const res = [];
     if (sort && !(await this._ensureSortedFile(sort))) {
       // sorting failed, fall back to unsorted results
