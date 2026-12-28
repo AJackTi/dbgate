@@ -10,6 +10,7 @@ const engines = {
   mysql: 'mysql@dbgate-plugin-mysql',
   sqlite: 'sqlite@dbgate-plugin-sqlite',
   mssql: 'mssql@dbgate-plugin-mssql',
+  clickhouse: 'clickhouse@dbgate-plugin-clickhouse',
 };
 
 for (const [dialect, engine] of Object.entries(engines)) {

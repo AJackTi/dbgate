@@ -20,6 +20,7 @@ const DIALECTS = {
   'mariadb@dbgate-plugin-mysql': 'mysql',
   'sqlite@dbgate-plugin-sqlite': 'sqlite',
   'mssql@dbgate-plugin-mssql': 'mssql',
+  'clickhouse@dbgate-plugin-clickhouse': 'clickhouse',
 };
 
 const isUtf8 = ({ encoding }) => ['utf-8', 'utf8'].includes(encoding?.toLowerCase());

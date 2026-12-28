@@ -179,9 +179,11 @@ impl QueryHandler<'_> {
 }
 
 impl ResultHandler for QueryHandler<'_> {
-    fn recordset(&mut self, columns: &Value, _include_engine: bool) {
+    fn recordset(&mut self, columns: &Value, include_engine: bool) {
         let mut header = stream_header();
-        header.insert("engine".into(), json!(self.engine));
+        if include_engine {
+            header.insert("engine".into(), json!(self.engine));
+        }
         match &self.structure {
             Value::Object(structure) => header.extend(structure.clone()),
             _ => drop(header.insert("columns".into(), columns.clone())),

@@ -26,7 +26,9 @@ pub fn write_string(out: &mut Vec<u8>, dialect: OutputDialect, text: &str) {
     out.push(b'\'');
     for &byte in text.as_bytes() {
         match (byte, dialect) {
-            (b'\'' | b'\\', Some(Dialect::Mysql)) => out.extend_from_slice(&[b'\\', byte]),
+            (b'\'' | b'\\', Some(Dialect::Mysql | Dialect::Clickhouse)) => {
+                out.extend_from_slice(&[b'\\', byte])
+            }
             (b'\'', _) => out.extend_from_slice(b"''"),
             _ => out.push(byte),
         }
@@ -40,7 +42,7 @@ fn write_bytes(out: &mut Vec<u8>, dialect: OutputDialect, bytes: impl Iterator<I
         Some(Dialect::Mysql) => (b"unhex('", b"')"),
         Some(Dialect::Sqlite) => (b"x'", b"'"),
         Some(Dialect::Mssql) => (b"0x", b""),
-        None => return out.extend_from_slice(b"NULL"),
+        Some(Dialect::Clickhouse) | None => return out.extend_from_slice(b"NULL"),
     };
     out.extend_from_slice(start);
     for byte in bytes {

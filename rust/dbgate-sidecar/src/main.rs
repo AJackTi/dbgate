@@ -1,6 +1,7 @@
 //! Replacement of forked Node processes, which hold database connections. Started by
 //! packages/api/src/utility/rustSidecar.js, see rust/README.md for the protocol.
 
+mod clickhouse;
 mod copy;
 mod database;
 mod db;
@@ -48,6 +49,7 @@ fn main() {
             return dump_sql_selects(match std::env::args().nth(2).as_deref() {
                 Some("mysql") => sqltree::Dialect::Mysql,
                 Some("mssql") => sqltree::Dialect::Mssql,
+                Some("clickhouse") => sqltree::Dialect::Clickhouse,
                 Some("sqlite") => sqltree::Dialect::Sqlite,
                 _ => sqltree::Dialect::Postgres,
             })

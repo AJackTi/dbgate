@@ -63,6 +63,34 @@ const mysqlServers = ['mysql', 'mariadb']
   })
   .filter(x => x.connection.server);
 
+/** ClickHouse configured by environment variables CLICKHOUSE_HOST, CLICKHOUSE_PORT, CLICKHOUSE_USER, CLICKHOUSE_PASSWORD */
+const clickhouse = process.env.CLICKHOUSE_HOST && {
+  connection: {
+    engine: 'clickhouse@dbgate-plugin-clickhouse',
+    useDatabaseUrl: 1,
+    databaseUrl: `http://${process.env.CLICKHOUSE_HOST}:${process.env.CLICKHOUSE_PORT || '8123'}`,
+    user: process.env.CLICKHOUSE_USER || 'default',
+    password: process.env.CLICKHOUSE_PASSWORD || '',
+    server: undefined,
+    port: undefined,
+  },
+  /** Runs commands separated by semicolons at the ends of lines, returns text of the last result */
+  async run(sql, database = 'default') {
+    const { databaseUrl, user, password } = clickhouse.connection;
+    let text = '';
+    for (const body of sql.split(/;\s*$/m).filter(x => x.trim())) {
+      const response = await fetch(`${databaseUrl}/?${new URLSearchParams({ database })}`, {
+        method: 'POST',
+        headers: { Authorization: `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}` },
+        body,
+      });
+      text = await response.text();
+      if (!response.ok) throw new Error(text);
+    }
+    return text;
+  },
+};
+
 /** SQL Server configured by environment variables MSSQL_HOST, MSSQL_PORT, MSSQL_USER, MSSQL_PASSWORD */
 const mssql = process.env.MSSQL_HOST && {
   connection: {
@@ -250,6 +278,7 @@ module.exports = {
   normalizeSessionMessages,
   mysqlServers,
   mssql,
+  clickhouse,
   sqlite,
   connection,
   childEnv,
