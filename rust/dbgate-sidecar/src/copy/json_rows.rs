@@ -2,7 +2,7 @@
 
 use serde_json::{json, Map, Value};
 
-use super::json::{get_property, unescape, Fields};
+use super::json::{get_property, unescape, Fields, UNDEFINED};
 use super::writers::{WriteResult, Writer, ROWS_PER_INSERT};
 use super::Parent;
 use crate::db::{DbError, Driver};
@@ -97,13 +97,16 @@ impl Writer for JsonRowsWriter<'_> {
     }
 
     fn row(&mut self, row: &[u8]) -> WriteResult {
-        if memchr::memmem::find(row, b"{\"$").is_none() {
+        let is_copied = |x: &[u8]| memchr::memmem::find(row, x).is_none();
+        if is_copied(b"{\"$") && is_copied(b":undefined") {
             self.rows.extend_from_slice(row);
         } else {
             self.fields.read(row);
             self.rows.push(b'{');
-            for (index, (key, value)) in self.fields.iter(row).enumerate() {
-                if index > 0 {
+            let start = self.rows.len();
+            // names of missing values are only in the header
+            for (key, value) in self.fields.iter(row).filter(|x| x.1 != UNDEFINED) {
+                if self.rows.len() > start {
                     self.rows.push(b',');
                 }
                 self.rows.extend_from_slice(key);
@@ -133,10 +136,6 @@ impl Writer for JsonRowsWriter<'_> {
 
     fn written_rows(&self) -> u64 {
         self.written_rows
-    }
-
-    fn omits_undefined(&self) -> bool {
-        true
     }
 
     fn requires_columns(&self) -> bool {

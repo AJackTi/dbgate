@@ -5,7 +5,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { fork } = require('child_process');
-const { psql, connection: postgresConnection, mysqlServers, sqlite, childEnv } = require('./harness');
+const { psql, connection: postgresConnection, mysqlServers, sqlite, clickhouse, childEnv } = require('./harness');
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dbgate-copy-'));
 const file = name => path.join(directory, name);
@@ -601,6 +601,187 @@ for (const db of [postgres, ...mysqlServers.map(mysqlDatabase), sqliteDatabase])
     });
   });
 }
+
+describe('clickhouse', { skip: !clickhouse && 'CLICKHOUSE_HOST is not set' }, () => {
+  const run = sql => clickhouse.run(sql, database);
+  const connection = { ...clickhouse?.connection, database, defaultDatabase: database };
+  const tableReader = pureName => ['tableReader', { connection, pureName }];
+  let lastTable = 0;
+
+  before(async () => {
+    await clickhouse.run(`CREATE DATABASE ${database}`);
+    await run(fs.readFileSync(path.join(__dirname, 'schema-clickhouse.sql'), 'utf-8'));
+    await run(`CREATE TABLE numbers ENGINE = MergeTree ORDER BY id AS SELECT toInt32(number + 1) AS id, concat('name ', toString(id)) AS name,
+        id / 7 AS ratio, toDecimal64(id * 1.1, 2) AS price, id % 2 = 0 AS flag, toDateTime('2024-01-02 03:04:05', 'UTC') AS created
+        FROM numbers(5000);
+      CREATE TABLE big_numbers ENGINE = MergeTree ORDER BY id AS SELECT toUInt64('18446744073709550000') + number AS id,
+        toDecimal128('12345678901234567890.12', 2) AS price FROM numbers(300);`);
+  });
+  after(() => clickhouse.run(`DROP DATABASE ${database}`));
+
+  /** Runs the same job into two tables. */
+  async function compareTables(job, writerProps, { create, sidecars = 1 } = {}) {
+    lastTable += 1;
+    const results = {};
+    let writtenRows;
+    for (const name of ['js', 'rust']) {
+      // positions in errors depend on the length of the name
+      const usedName = `target_${name.slice(0, 2)}_${lastTable}`;
+      if (create) await run(create(usedName));
+      const writer = ['tableWriter', { connection, pureName: usedName, ...writerProps }];
+      const { error, messages, sidecars: used } = await runners[name].run({ ...job, writer });
+      if (name == 'rust') assert.equal(used, sidecars);
+      const clean = text => text?.replaceAll(usedName, 'target').replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, 'uuid');
+      const { counts, ...summary } = summarizeMessages(messages);
+      if (name == 'rust') writtenRows = counts['job written'];
+      // the JS driver doesn't count written rows
+      delete counts['job written'];
+      results[name] = {
+        error: clean(error?.message),
+        // failed insert crashes the script in the JS driver, so only the message is the same
+        messages: error ? null : JSON.parse(clean(JSON.stringify({ counts, ...summary }))),
+        content: await run(`SELECT * FROM ${usedName} ORDER BY ALL`).catch(err => clean(err.message)),
+        types: await run(
+          `SELECT name, type FROM system.columns WHERE database = currentDatabase() AND table = '${usedName}'`
+        ),
+      };
+    }
+    assert.deepEqual(results.rust, results.js);
+    return { ...results.js, writtenRows };
+  }
+
+  test('export of tables', async () => {
+    for (const table of ['departments', 'all_types', 'numbers', 'no_key', 'v_dep']) {
+      for (const [functionName, props, extension] of FILE_WRITERS) {
+        const { error, content } = await compareFiles(
+          { reader: tableReader(table), writer: [functionName, props], options },
+          extension
+        );
+        assert.equal(error, undefined);
+        assert.ok(content.length > 10);
+      }
+    }
+  });
+
+  test('export of queries', async () => {
+    for (const query of [
+      'SELECT 1 AS id, id AS "2", 3 AS "5", \'a\\\'b\\\\\' AS name',
+      'SELECT * FROM numbers WHERE id < 0',
+      'SELECT * FROM all_types ORDER BY id',
+      'SELECT a.id, b.id FROM departments a CROSS JOIN departments b ORDER BY a.id, b.id',
+    ]) {
+      for (const [functionName, props, extension] of FILE_WRITERS) {
+        const reader = ['queryReader', { connection, query }];
+        await compareFiles({ reader, writer: [functionName, props], options }, extension);
+      }
+    }
+  });
+
+  test('numbers which are not exact in JS', async () => {
+    const fileName = file('exact.csv');
+    const { error } = await runners.rust.run({
+      reader: tableReader('big_numbers'),
+      writer: ['csv.writer', { fileName }],
+      options,
+    });
+    assert.equal(error, null);
+    const lines = fs.readFileSync(fileName, 'utf-8').split('\n');
+    assert.equal(lines[1], '18446744073709550000,12345678901234567890.12');
+    const { error: copyError, sidecars } = await runners.rust.run({
+      reader: tableReader('big_numbers'),
+      writer: ['tableWriter', { connection, pureName: 'big "copy"', createIfNotExists: true }],
+      options,
+    });
+    assert.equal(copyError, null);
+    assert.equal(sidecars, 1);
+    assert.equal(await run('SELECT * FROM "big \\"copy\\"" EXCEPT SELECT * FROM big_numbers'), '');
+    assert.equal(await run('SELECT count() FROM "big \\"copy\\""'), '300\n');
+  });
+
+  test('import into a new table', async () => {
+    const create = { createIfNotExists: true, progressName: 'job' };
+    const csvContent = 'id,name,note\n1,x,"a ""quoted"" \\ \'text\'"\n2,,\n3, é😀,"line\nbreak"\n';
+    const reader = ['csv.reader', { fileName: writeFile('clickhouse.csv', csvContent) }];
+    const { content, writtenRows } = await compareTables({ reader, options }, create);
+    assert.ok(content.includes('é😀'));
+    assert.equal(writtenRows, 3);
+    await compareTables({ reader: tableReader('numbers'), options }, create);
+    await compareTables({ reader: tableReader('departments'), options }, create);
+    const { error: sizeError } = await compareTables({ reader: tableReader('all_types'), options }, create);
+    assert.match(sizeError, /^Too large value for FixedString/);
+    const typesQuery = 'SELECT * EXCEPT c_fixed FROM all_types';
+    const types = await compareTables({ reader: ['queryReader', { connection, query: typesQuery }], options }, create);
+    assert.equal(types.writtenRows, 2);
+    const query = 'SELECT id, name FROM numbers';
+    await compareTables({ reader: ['queryReader', { connection, query }], options }, create);
+    const texts = [{ id: 1, name: 'x\u2028"', other: { a: [1, null] } }, { name: null, missing: 5 }, {}];
+    const jsonFile = writeFile('clickhouse.jsonl', jsonLines(texts));
+    await compareTables({ reader: ['jsonLinesReader', { fileName: jsonFile }], options }, create);
+    const mapped = {
+      ...options,
+      columns: [
+        { src: 'name', dst: 'x' },
+        { src: 'missing', dst: 'y' },
+        { src: 'id', dst: 'z' },
+      ],
+    };
+    await compareTables({ reader, options: mapped }, create);
+    const empty = ['csv.reader', { fileName: writeFile('empty.csv', 'a,b\n') }];
+    const { error } = await compareTables({ reader: empty, options }, create);
+    assert.equal(error, undefined);
+  });
+
+  test('import into an existing table', async () => {
+    const rows = Array.from({ length: 250 }, (_, id) => ({ name: `new ${id}`, unknown: 1, id }));
+    const reader = ['jsonLinesReader', { fileName: writeFile('clickhouse-existing.jsonl', jsonLines(rows)) }];
+    const create = name =>
+      `CREATE TABLE ${name} ENGINE = MergeTree ORDER BY id AS SELECT id, name, ratio FROM numbers WHERE id < 10`;
+    assert.equal((await compareTables({ reader, options }, {}, { create })).content.split('\n').length, 260);
+    await compareTables({ reader, options }, { dropIfExists: true, createIfNotExists: true }, { create });
+    await compareTables({ reader, options }, { truncate: true }, { create });
+    const missing = await compareTables({ reader, options }, { progressName: 'job' });
+    assert.ok(missing.error);
+  });
+
+  test('rows before a failed one are kept', async () => {
+    const reader = tableReader('numbers');
+    const errors = [];
+    for (const definition of [
+      "id Int32, name String, CONSTRAINT c CHECK name != 'name 3333'",
+      "id Int32, name Enum16('name 1' = 1)",
+      // value which cannot be parsed
+      `id Int32, name Enum16(${Array.from({ length: 3332 }, (_, x) => `'name ${x + 1}' = ${x + 1}`).join()})`,
+    ]) {
+      const create = name => `CREATE TABLE ${name} (${definition}) ENGINE = MergeTree ORDER BY id`;
+      const { error, content } = await compareTables({ reader, options }, { progressName: 'job' }, { create });
+      errors.push(error);
+      if (!definition.includes("('name 1' = 1)")) {
+        // 101 rows are inserted at once
+        assert.ok(content.includes('name 3232\n') && !content.includes('name 3233\n'));
+      }
+    }
+    assert.match(errors[0], /^Constraint/);
+    assert.match(errors[1], /name 2/);
+    assert.match(errors[2], /name 3333/);
+  });
+
+  test('failed query', async () => {
+    const query = 'SELECT number, throwIf(number = 100000) FROM numbers(200000) SETTINGS max_block_size = 1000';
+    for (const [sql, expected] of [
+      ['SELECT * FROM missing_table', /^Unknown table expression/],
+      [query, /^Error: Value passed to 'throwIf' function/],
+    ]) {
+      const { error, messages, sidecars } = await runners.rust.run({
+        reader: ['queryReader', { connection, query: sql }],
+        writer: ['jsonLinesWriter', { fileName: file('clickhouse-failed.jsonl') }],
+        options,
+      });
+      assert.equal(sidecars, 1);
+      assert.match(error.message, expected);
+      assert.deepEqual(summarizeMessages(messages).errors, [error.message]);
+    }
+  });
+});
 
 test('copying of a table inside of one SQLite database', async () => {
   for (const mode of ['delete', 'wal']) {
