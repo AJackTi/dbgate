@@ -1,0 +1,3 @@
+# C compiler and linker for Linux binaries, used by buildSidecar.js
+cargo-zigbuild==0.25.1
+ziglang==0.17.1

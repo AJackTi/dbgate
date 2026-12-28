@@ -100,6 +100,12 @@ jobs:
           <<cd_merged>>
           yarn run prepare:docker
 
+      - name: Build Rust sidecar
+        run: |
+          <<cd_merged>>
+          python3 -m pip install -r rust/build-requirements.txt
+          yarn build:sidecar:docker
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@2b82ce82d56a2a04d2637cd93a637ae1b359c0a7 # v2.2.0
 

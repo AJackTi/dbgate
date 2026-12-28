@@ -7,6 +7,7 @@ const { driverBase, getLogger, extractErrorLogData } = require('dbgate-tools');
 
 const requireEngineDriver = require('./requireEngineDriver');
 const { isSupportedConnection, resolveConnection, readMessages } = require('./rustSidecar');
+const { getRustSidecarPath } = require('./rustSidecarPath');
 
 const logger = getLogger('rustCopy');
 
@@ -90,7 +91,7 @@ function lazyWritable(openStreams) {
  * @param {() => any} openStreams - creates streams of the JS implementation
  */
 async function nativeCopyReader(options, openStreams) {
-  if (!process.env.DBGATE_RUST_SIDECAR || !isSupportedReader[options.type](options)) return await openStreams();
+  if (!getRustSidecarPath() || !isSupportedReader[options.type](options)) return await openStreams();
   return Object.assign(lazyReadable(openStreams), { [NATIVE_COPY]: { options, openStreams } });
 }
 
@@ -101,13 +102,13 @@ async function nativeCopyReader(options, openStreams) {
  * @param {() => any} openStreams - creates streams of the JS implementation
  */
 async function nativeCopyWriter(options, openStreams) {
-  if (!process.env.DBGATE_RUST_SIDECAR || !isSupportedWriter[options.type](options)) return await openStreams();
+  if (!getRustSidecarPath() || !isSupportedWriter[options.type](options)) return await openStreams();
   return Object.assign(lazyWritable(openStreams), { [NATIVE_COPY]: { options, openStreams } });
 }
 
 /** `writable` is not changed, it does nothing until the first row is written. It also prepares the table for the sidecar. */
 function nativeCopyTableWriter(writable, { connection, driver, dbhan, pureName }) {
-  if (process.env.DBGATE_RUST_SIDECAR && _.isPlainObject(connection)) {
+  if (getRustSidecarPath() && _.isPlainObject(connection)) {
     writable[NATIVE_COPY] = {
       options: { type: 'table', connection, connectionMode: 'write', driver, dbhan, pureName, writable },
       openStreams: () => writable,
@@ -199,7 +200,10 @@ function createCopyError({ error, invalidJson }) {
 /** @returns {Promise<boolean>} false when it has to be done by the JS implementation, nothing was written yet */
 function runCopyProcess(message, { prepare, onProgress }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.env.DBGATE_RUST_SIDECAR, ['copyProcess'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const child = spawn(getRustSidecarPath(), ['copyProcess'], {
+      stdio: ['pipe', 'pipe', 'inherit'],
+      windowsHide: true,
+    });
     let hasStarted = true;
     const send = data => child.stdin.write(JSON.stringify(data) + '\n');
     const fail = err => {
@@ -256,7 +260,7 @@ function runCopyProcess(message, { prepare, onProgress }) {
  * @returns {Promise<boolean>} false when it has to be done by the JS implementation
  */
 async function runNativeCopy(input, output, { columns, reporter }) {
-  if (!input[NATIVE_COPY] || !output[NATIVE_COPY]) return false;
+  if (!input[NATIVE_COPY] || !output[NATIVE_COPY] || !getRustSidecarPath()) return false;
   const reader = input[NATIVE_COPY].options;
   const writer = output[NATIVE_COPY].options;
   if (columns) {

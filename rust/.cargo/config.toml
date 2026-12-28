@@ -1,0 +1,3 @@
+# the binary must not need the Visual C++ redistributable package
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

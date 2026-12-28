@@ -17,6 +17,8 @@ app/packages/plugins
 docker/public
 docker/bundle.js
 docker/plugins
+docker/rust-sidecar
+app/rust-sidecar
 
 # misc
 .DS_Store

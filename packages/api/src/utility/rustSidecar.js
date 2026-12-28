@@ -14,6 +14,7 @@ const { enrichQueryResultColumns } = require('./queryResultMetadata');
 const { changeSetToSql } = require('dbgate-datalib');
 const { scriptToSql } = require('dbgate-sqltree');
 const { getQueryResultUpdateSql } = require('./queryResultChangeSet');
+const { getRustSidecarPath } = require('./rustSidecarPath');
 
 const logger = getLogger('rustSidecar');
 
@@ -53,6 +54,8 @@ function isSupportedConnection(processName, connection) {
     !connection.sslCertFile &&
     !connection.sslKeyFile &&
     !connection._id?.startsWith('cloud://') &&
+    // sockets are named pipes on Windows
+    !(connection.authType == 'socket' && process.platform == 'win32') &&
     // pg reads SSL configuration from this variable
     !(connection.engine == POSTGRES_ENGINE && process.env.PGSSLMODE) &&
     // only logins with a password, port of a named instance has to be discovered
@@ -149,7 +152,10 @@ class RustSidecarProcess extends EventEmitter {
     // log records are received as messages, this stream is only a part of the interface
     this.stdout = new PassThrough();
 
-    this.child = spawn(process.env.DBGATE_RUST_SIDECAR, [processName], { stdio: ['pipe', 'pipe', 'pipe'] });
+    this.child = spawn(getRustSidecarPath(), [processName], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
     this.stderr = this.child.stderr;
     // failed write is followed by exit
     this.child.stdin.on('error', err => logger.debug(extractErrorLogData(err), 'DBGM-00000 Rust sidecar input closed'));
@@ -400,7 +406,7 @@ class RustSidecarProcess extends EventEmitter {
 /**
  * Starts process holding a database connection.
  *
- * Experimental: when environment variable DBGATE_RUST_SIDECAR contains path to the sidecar binary (see /rust),
+ * Experimental: when the sidecar is enabled by environment variable DBGATE_RUST_SIDECAR (see /rust),
  * it is used instead of the JS process for connections which it supports.
  *
  * @param {'databaseConnectionProcess' | 'sessionProcess'} processName
@@ -408,7 +414,7 @@ class RustSidecarProcess extends EventEmitter {
  * @returns {import('child_process').ChildProcess}
  */
 function startConnectionProcess(processName, connection, forkJsProcess) {
-  if (!process.env.DBGATE_RUST_SIDECAR || !isSupportedConnection(processName, connection)) {
+  if (!isSupportedConnection(processName, connection) || !getRustSidecarPath()) {
     return forkJsProcess();
   }
   // @ts-ignore only the used part of ChildProcess is implemented

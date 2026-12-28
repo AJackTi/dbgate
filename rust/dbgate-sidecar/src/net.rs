@@ -11,6 +11,10 @@ use rustls::{ClientConnection, StreamOwned};
 use crate::db::DbError;
 use crate::tls::{create_tls_connection, TlsOptions};
 
+/// The same as in Node (autoSelectFamilyAttemptTimeout), used for all addresses of a host but the last one. Windows
+/// needs 2 seconds to refuse a connection to `::1`, when the server listens only on IPv4.
+const ADDRESS_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
+
 #[derive(Debug)]
 pub enum TlsError {
     Tls(String),
@@ -83,17 +87,19 @@ impl Stream {
     ) -> Result<Stream, DbError> {
         let address = format!("{host}:{port}");
         let connect = || -> io::Result<TcpStream> {
-            let Some(timeout) = timeout else {
-                return TcpStream::connect((host, port));
+            let addresses: Vec<_> = (host, port).to_socket_addrs()?.collect();
+            let Some((last, others)) = addresses.split_last() else {
+                return Err(io::Error::other("host has no address"));
             };
-            let mut error = io::Error::other("host has no address");
-            for address in (host, port).to_socket_addrs()? {
-                match TcpStream::connect_timeout(&address, timeout) {
-                    Ok(stream) => return Ok(stream),
-                    Err(err) => error = err,
+            for address in others {
+                if let Ok(stream) = TcpStream::connect_timeout(address, ADDRESS_ATTEMPT_TIMEOUT) {
+                    return Ok(stream);
                 }
             }
-            Err(error)
+            match timeout {
+                Some(timeout) => TcpStream::connect_timeout(last, timeout),
+                None => TcpStream::connect(last),
+            }
         };
         let tcp = connect().map_err(|err| connect_error(&address, &err))?;
         tcp.set_nodelay(true)?;
@@ -138,12 +144,19 @@ impl Stream {
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        match self {
-            Stream::Tcp(s) => s.set_read_timeout(timeout),
-            Stream::Tls(s) => s.sock.set_read_timeout(timeout),
+        let tcp = match self {
+            Stream::Tcp(s) => s,
+            Stream::Tls(s) => &s.sock,
             #[cfg(unix)]
-            Stream::Unix(s) => s.set_read_timeout(timeout),
+            Stream::Unix(s) => return s.set_read_timeout(timeout),
+        };
+        // Windows prolongs timeouts by up to 500 ms, 1 ms is used only for checking of received data
+        #[cfg(windows)]
+        {
+            let is_check = timeout.is_some_and(|x| x <= Duration::from_millis(1));
+            tcp.set_nonblocking(is_check)?;
         }
+        tcp.set_read_timeout(timeout)
     }
 }
 

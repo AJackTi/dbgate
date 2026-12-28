@@ -10,6 +10,7 @@ _templates:
       "<<cd_merged>>": ''
       "<<adjust>>": '--community'
       "<<artifact-root>>": 'app/dist'
+      "<<app-root>>": 'app'
       "<<channel>>": beta
       "<<suffix>>": 'beta'
   _community_stable:
@@ -22,6 +23,7 @@ _templates:
       "<<cd_merged>>": ''
       "<<adjust>>": '--community'
       "<<artifact-root>>": 'app/dist'
+      "<<app-root>>": 'app'
       "<<suffix>>": 'latest'
   _community_check:
     file: build-app-check.yaml
@@ -32,6 +34,7 @@ _templates:
       "<<cd_merged>>": ''
       "<<adjust>>": '--community'
       "<<artifact-root>>": 'app/dist'
+      "<<app-root>>": 'app'
       "<<suffix>>": 'check'
 
   _premium_beta:
@@ -47,6 +50,7 @@ _templates:
         cd dbgate-merged
       "<<adjust>>": '--premium'
       "<<artifact-root>>": '../dbgate-merged/app/dist'
+      "<<app-root>>": '../dbgate-merged/app'
       "<<channel>>": 'premium-beta'
       "<<suffix>>": 'premium-beta'
 
@@ -63,6 +67,7 @@ _templates:
         cd dbgate-merged
       "<<adjust>>": '--premium'
       "<<artifact-root>>": '../dbgate-merged/app/dist'
+      "<<app-root>>": '../dbgate-merged/app'
       "<<channel>>": 'premium'
       "<<suffix>>": 'premium-latest'
 
@@ -152,6 +157,40 @@ jobs:
         run: |
           <<cd_merged>>
           yarn fillPackagedPlugins
+
+      - name: Install zig
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          <<cd_merged>>
+          python -m pip install -r rust/build-requirements.txt
+      - name: Build Rust sidecar
+        run: |
+          <<cd_merged>>
+          yarn build:sidecar:app
+
+      # signed before packaging, the steps below sign only installers
+      - name: Azure login for Rust sidecar (OIDC)
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        if: matrix.os == 'windows-2022'
+        with:
+          client-id: ${{ secrets.AZURE_TC_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TC_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Sign Rust sidecar with Azure Trusted Signing
+        uses: azure/trusted-signing-action@1d365fec12862c4aa68fcac418143d73f0cea293 # v0.5.11
+        if: matrix.os == 'windows-2022'
+        with:
+          endpoint: https://wus3.codesigning.azure.net/
+          trusted-signing-account-name: DbGate
+          certificate-profile-name: DbGate-Release
+
+          files-folder: <<app-root>>/rust-sidecar
+          files-folder-filter: exe
+          files-folder-recurse: true
+
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
       - name: Install Snapcraft
         _if: _community
         if: matrix.os == 'ubuntu-22.04'
