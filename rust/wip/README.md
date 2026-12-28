@@ -5,7 +5,6 @@ used by the build. This directory will be deleted when the parts are merged.
 
 | Patch | Part | Base commit |
 |---|---|---|
-| `mssql-copy.patch` | SQL Server: import/export, tests, benchmark | `89a3006` |
 | `mongo.patch` | MongoDB | `89a3006` |
 | `oracle.patch` | Oracle | `89a3006` |
 | `formats.patch` | Excel, XML, DBF and zipped files | `f97aa24` |
