@@ -27,7 +27,8 @@ jobs:
             targets: --linux AppImage deb --x64
           - os: windows-2022
             targets: --win nsis zip --x64
-          - os: macos-15
+          # arm64 runners are often not available, the app for arm64 is only built here
+          - os: macos-15-intel
             targets: --mac dmg --x64 --arm64 -c.mac.identity=- -c.mac.notarize=false -c.mac.hardenedRuntime=false
     steps:
       - uses: actions/setup-python@v5
