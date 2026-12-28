@@ -143,7 +143,10 @@ Other servers:
 - MongoDB: `MONGO_HOST`, `MONGO_PORT`, optional `MONGO_USER`, `MONGO_PASSWORD` and `MONGO_CA_FILE`
 - ClickHouse: `CLICKHOUSE_HOST`, `CLICKHOUSE_PORT` (HTTP), `CLICKHOUSE_PASSWORD`
 
-SSL is tested when it is enabled on the server, `TEST_SSL_CA_FILE` is the CA of a server certificate issued for `localhost`.
+Encrypted connections to Oracle and ClickHouse are tested with a local proxy, its certificates are created by `openssl`, which must
+be installed. No configuration of the server is needed.
+
+For the other servers, SSL is tested when it is enabled on the server, `TEST_SSL_CA_FILE` is the CA of a server certificate issued for `localhost`.
 With `API_BUNDLE=<absolute path>/packages/api/dist/bundle.js`, the Node processes are started from the production build. This should be
 always set for `node test/benchmark.js [postgres|mysql|mariadb|sqlite|mssql|oracle] [copy]`, development sources start
 much slower. Data files are measured by `node test/benchmarkJsl.js`.
