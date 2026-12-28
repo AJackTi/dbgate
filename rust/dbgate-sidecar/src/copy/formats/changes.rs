@@ -94,12 +94,22 @@ fn is_removed(value: &[u8]) -> bool {
         .is_some_and(|x| !matches!(x, b"false" | b"null" | b"0" | b"\"\""))
 }
 
+/// Port of `_.omitBy`, which also ignores names related to prototypes.
 fn without_removed(row: &[u8]) -> Vec<u8> {
     let mut fields = Fields::default();
     fields.read(row);
     let mut data = b"{".to_vec();
     let mut is_first = true;
-    for (key, value) in fields.iter(row).filter(|x| !is_removed(x.1)) {
+    let is_ignored = |key: &[u8]| {
+        matches!(
+            key,
+            b"\"__proto__\"" | b"\"constructor\"" | b"\"prototype\""
+        )
+    };
+    for (key, value) in fields.iter(row) {
+        if is_ignored(key) || is_removed(value) {
+            continue;
+        }
         if !std::mem::take(&mut is_first) {
             data.push(b',');
         }

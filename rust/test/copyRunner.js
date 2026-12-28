@@ -1,14 +1,23 @@
-// Runs import/export jobs in the same way as scripts started by the runners controller. Child process of copy.test.js.
+// Runs import/export jobs in the same way as scripts started by the runners controller. Child process of copy.test.js
+// and formats.test.js.
 const path = require('path');
 const net = require('net');
 const childProcess = require('child_process');
 
 const root = path.resolve(__dirname, '../..');
 let sidecars = 0;
+// jobs left to the JS implementation by the sidecar
+let refusals = 0;
 const { spawn } = childProcess;
 childProcess.spawn = (command, ...args) => {
-  if (command == process.env.DBGATE_RUST_SIDECAR) sidecars += 1;
-  return spawn(command, ...args);
+  const child = spawn(command, ...args);
+  if (command == process.env.DBGATE_RUST_SIDECAR) {
+    sidecars += 1;
+    child.stdout.on('data', data => {
+      if (data.includes('"sidecarUnsupported"')) refusals += 1;
+    });
+  }
+  return child;
 };
 
 // console.log is used in the CSV plugin
@@ -18,8 +27,16 @@ const dbgateApi = require(fileName);
 const requirePlugin = require(path.join(root, 'plugins/dbgate-plugin-csv/dist/backend.js'));
 dbgateApi.registerPlugins(requirePlugin);
 
-const getFunction = name =>
-  name.startsWith('csv.') ? requirePlugin.shellApi[name.substring('csv.'.length)] : dbgateApi[name];
+const plugins = { csv: requirePlugin };
+for (const name of (process.env.TEST_PLUGINS ?? '').split(',').filter(Boolean)) {
+  plugins[name] = require(path.join(root, `plugins/dbgate-plugin-${name}/dist/backend.js`));
+  dbgateApi.registerPlugins(plugins[name]);
+}
+
+const getFunction = name => {
+  const [plugin, functionName] = name.split('.');
+  return functionName ? plugins[plugin].shellApi[functionName] : dbgateApi[plugin];
+};
 
 // scripts don't close connections, they are closed with the process
 const sockets = new Set();
@@ -45,9 +62,10 @@ process.send = message => {
 async function runJob(id, job) {
   jobName = `job-${id}`;
   const replaceName = (key, value) => (key == 'progressName' ? jobName : value);
-  const { reader, writer, options } = JSON.parse(JSON.stringify(job, replaceName));
+  const { reader, writer, options, more = [] } = JSON.parse(JSON.stringify(job, replaceName));
   messages = [];
   sidecars = 0;
+  refusals = 0;
   let error = null;
   let rows;
   // error thrown in a stream crashes the script, it is not reported by copyStream
@@ -61,6 +79,11 @@ async function runJob(id, job) {
     if (writer) {
       const output = await getFunction(writer[0])(writer[1]);
       await Promise.race([dbgateApi.copyStream(input, output, options), crashed]);
+      for (const { reader, writer } of more) {
+        const input = await getFunction(reader[0])(reader[1]);
+        await dbgateApi.copyStream(input, await getFunction(writer[0])(writer[1]));
+      }
+      await dbgateApi.finalizer.run();
     } else {
       // stream used directly by a custom script
       rows = [];
@@ -70,7 +93,7 @@ async function runJob(id, job) {
     error = { message: err.message, code: err.code, isCrash: err.isCrash };
   }
   for (const socket of sockets) socket.destroy();
-  return { error, messages, sidecars, rows };
+  return { error, messages, sidecars, refusals, rows };
 }
 
 process.on('message', async ({ id, job }) => originalSend({ id, result: await runJob(id, job) }));

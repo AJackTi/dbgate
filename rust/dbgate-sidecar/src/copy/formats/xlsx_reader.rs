@@ -516,7 +516,8 @@ impl<'a> Sheet<'a> {
         if tag.name == "/row" {
             return Ok(false);
         }
-        let is_known = |x: &(&str, &str)| matches!(x.0, "r" | "s" | "t" | "cm" | "vm" | "ph");
+        let is_known =
+            |x: &(&str, &str)| matches!(x.0, "r" | "s" | "t" | "cm" | "vm" | "ph" | "xml:space");
         if tag.name != "c" || !tag.attributes.iter().all(is_known) || !tag.has_unique_attributes() {
             return Err(unexpected());
         }

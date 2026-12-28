@@ -169,6 +169,7 @@ impl Reader {
         };
         if matches!(res, Err(CopyError::Unsupported(_))) {
             output.batch = Batch::default();
+            output.held = None;
         }
         // rows read before the error are written
         let _ = output.flush().and_then(|()| {
