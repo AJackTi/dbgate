@@ -210,6 +210,11 @@ impl DatabaseProcess {
                 Err(err) => Err(DbError::from_text(&err)),
             },
             "loadFieldValues" => self.load_field_values(message),
+            "documentRequest" => {
+                let result = self.connection.document_request(&message["request"]);
+                send_raw_result(msgid, &result);
+                Ok(())
+            }
             "schemaList" => self
                 .connection
                 .list_schemas()
@@ -270,16 +275,18 @@ impl DatabaseProcess {
         let sql = select_to_sql(&select, self.connection.dialect())
             .map_err(|err| DbError::from_text(&err))?;
         let res = self.connection.query(&sql, None)?;
-        let mut response = format!(
-            "{{\"msgtype\":\"response\",\"msgid\":{},\"result\":",
-            message["msgid"]
-        )
-        .into_bytes();
-        response.extend_from_slice(&res.rows);
-        response.push(b'}');
-        ipc::send_raw(response);
+        send_raw_result(&message["msgid"], &res.rows);
         Ok(())
     }
+}
+
+/// `result` is a JSON text.
+fn send_raw_result(msgid: &Value, result: &[u8]) {
+    let mut response =
+        format!("{{\"msgtype\":\"response\",\"msgid\":{msgid},\"result\":").into_bytes();
+    response.extend_from_slice(result);
+    response.push(b'}');
+    ipc::send_raw(response);
 }
 
 /// Port of driverBase.loadFieldValues

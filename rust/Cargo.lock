@@ -195,8 +195,10 @@ dependencies = [
  "chrono",
  "encoding_rs",
  "fallible-iterator",
+ "md-5",
  "postgres-protocol",
  "regex-lite",
+ "ring",
  "rsa",
  "rustls",
  "ryu-js",
@@ -204,6 +206,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+ "stringprep",
  "uuid",
  "webpki-roots",
 ]

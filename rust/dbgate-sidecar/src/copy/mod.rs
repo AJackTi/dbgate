@@ -5,7 +5,7 @@ mod csv;
 pub mod json;
 mod readers;
 pub mod sql;
-mod writers;
+pub mod writers;
 
 use std::fs::File;
 use std::io;
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::db::{self, ConnectFailure, DbError, Driver};
+use crate::mongo::writer::CollectionWriter;
 use crate::mssql::{self, bulk::JsConversions};
 use crate::sqltree::Dialect;
 use crate::{ipc, rows};
@@ -83,7 +84,7 @@ pub struct Parent {
 }
 
 impl Parent {
-    fn request(&mut self, message: Value) -> Result<Value, CopyError> {
+    pub fn request(&mut self, message: Value) -> Result<Value, CopyError> {
         ipc::send(message);
         // main thread exits the process when the parent dies
         self.messages.recv().map_err(|_| CopyError::Stopped)
@@ -125,7 +126,7 @@ impl Parent {
 }
 
 /// Is `__isStreamHeader` set?
-fn is_stream_header(row: &[u8]) -> bool {
+pub fn is_stream_header(row: &[u8]) -> bool {
     const NAME: &str = "__isStreamHeader";
     row.windows(NAME.len()).any(|x| x == NAME.as_bytes())
         && json::get_property(row, NAME)
@@ -190,6 +191,7 @@ fn open_writer<'a>(
                 _ => Box::new(TableWriter::new(driver, parent)),
             }
         }
+        "collection" => Box::new(CollectionWriter::new(options, parent)?),
         other => return Err(CopyError::Unsupported(format!("writer {other}"))),
     })
 }
@@ -289,7 +291,7 @@ fn needs_finished_reader(reader: &Value, writer: &Value) -> Result<bool, CopyErr
 fn copy(options: &Value, parent: &mut Parent) -> Result<(), CopyError> {
     let reader_options = &options["reader"];
     let writer_options = &options["writer"];
-    let is_json = matches!(writer_options["type"].as_str(), Some("json" | "jsonl"))
+    let is_json = matches!(writer_options["type"].as_str(), Some("json" | "jsonl" | "collection"))
         // values are also used as names of properties
         && writer_options["jsonStyle"] != "object";
     rows::keep_js_values(!is_json);

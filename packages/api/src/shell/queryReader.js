@@ -38,7 +38,12 @@ async function queryReader({
   }
   const dbhan = systemConnection || (await connectUtility(driver, connection, queryType == 'json' ? 'read' : 'script'));
 
-  if (queryType == 'json') return await driver.readJsonQuery(dbhan, query);
+  if (queryType == 'json') {
+    return await nativeCopyReader(
+      { type: 'document', connection, connectionMode: 'read', systemConnection, query },
+      () => driver.readJsonQuery(dbhan, query)
+    );
+  }
   return await nativeCopyReader(
     { type: 'query', connection, connectionMode: 'script', systemConnection, sql: query || sql },
     () => driver.readQuery(dbhan, query || sql)

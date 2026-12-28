@@ -32,6 +32,11 @@ const NATIVE_DATABASE_MESSAGES = [
   'saveQueryResultData',
 ];
 
+// Requests to a document database, which are converted by the driver (see createSidecarRequest)
+const DOCUMENT_REQUESTS = ['collectionData', 'loadFieldValues', 'updateCollection'];
+const NATIVE_DOCUMENT_MESSAGES = ['connect', 'ping', 'syncModel', 'getStructure'];
+
+const MONGO_ENGINE = 'mongo@dbgate-plugin-mongo';
 const POSTGRES_ENGINE = 'postgres@dbgate-plugin-postgres';
 const MSSQL_ENGINE = 'mssql@dbgate-plugin-mssql';
 const SUPPORTED_ENGINES = [
@@ -40,6 +45,7 @@ const SUPPORTED_ENGINES = [
   'mariadb@dbgate-plugin-mysql',
   'sqlite@dbgate-plugin-sqlite',
   MSSQL_ENGINE,
+  MONGO_ENGINE,
 ];
 
 // Messages describing state of the connection. When JS process is only a helper, these are sent from Rust.
@@ -48,7 +54,8 @@ const CONNECTION_STATE_MESSAGES = ['status', 'structure', 'structureTime', 'vers
 function isSupportedConnection(processName, connection) {
   return (
     SUPPORTED_ENGINES.includes(connection?.engine) &&
-    !connection.useDatabaseUrl &&
+    // the sidecar itself refuses connection strings, which it doesn't support
+    (!connection.useDatabaseUrl || (connection.engine == MONGO_ENGINE && !connection.useSshTunnel)) &&
     connection.authType != 'awsIam' &&
     !connection.sslCertFile &&
     !connection.sslKeyFile &&
@@ -88,6 +95,8 @@ async function resolveConnection(connection, driver, getSshTunnel) {
     'defaultIsolationLevel',
     'enableCleartextPlugin',
     'trustServerCertificate',
+    'useDatabaseUrl',
+    'databaseUrl',
   ]);
 
   if (connection.useSshTunnel) {
@@ -134,6 +143,10 @@ class RustSidecarProcess extends EventEmitter {
     super();
     this.isSession = processName == 'sessionProcess';
     this.driver = requireEngineDriver(connection);
+    this.isDocumentDatabase = connection.engine == MONGO_ENGINE;
+    this.isExecutingScript = false;
+    // messages for the JS process, which will replace the sidecar when the running script is finished
+    this.waitingForReplacement = null;
     this.forkJsProcess = forkJsProcess;
     this.jsReplacement = null;
     this.jsHelper = null;
@@ -215,10 +228,21 @@ class RustSidecarProcess extends EventEmitter {
     if (msgtype == 'connect') {
       this.connectMessage = message;
       if (!this.isSession && message.structure) this.setStructure(message.structure);
-    } else if (msgtype != 'ping') this.unconfirmedMessages?.push(message);
+    } else if (msgtype != 'ping') {
+      if (this.isDocumentDatabase && this.isSession) {
+        this.sendDocumentSessionMessage(message);
+        return;
+      }
+      this.unconfirmedMessages?.push(message);
+    }
 
     if (!this.isSession) {
-      if (!NATIVE_DATABASE_MESSAGES.includes(msgtype)) {
+      if (this.isDocumentDatabase && DOCUMENT_REQUESTS.includes(msgtype)) {
+        this.sendDocumentRequest(message);
+        return;
+      }
+      const nativeMessages = this.isDocumentDatabase ? NATIVE_DOCUMENT_MESSAGES : NATIVE_DATABASE_MESSAGES;
+      if (!nativeMessages.includes(msgtype)) {
         this.sendToJsHelper(message);
         return;
       }
@@ -228,7 +252,59 @@ class RustSidecarProcess extends EventEmitter {
     const translated = await this.translateMessage(message);
     // could be replaced when waiting
     if (this.jsReplacement) return;
-    this.child.stdin.write(JSON.stringify(translated) + '\n');
+    this.sendToSidecar(translated);
+  }
+
+  sendToSidecar(message) {
+    this.child.stdin.write(JSON.stringify(message) + '\n');
+  }
+
+  isReadOnly() {
+    const connection = this.isSession ? this.connectMessage : this.connectMessage?.connection;
+    return !!connection?.isReadOnly;
+  }
+
+  sendDocumentRequest(message) {
+    const { msgid, msgtype } = message;
+    const request =
+      msgtype == 'updateCollection' && this.isReadOnly() ? null : this.driver.createSidecarRequest?.(message);
+    if (request) this.sendToSidecar({ msgtype: 'documentRequest', msgid, request });
+    else this.sendToJsHelper(message);
+  }
+
+  /** Scripts are written in JavaScript, only the simplest ones can be executed without it. */
+  sendDocumentSessionMessage(message) {
+    if (this.waitingForReplacement) {
+      this.waitingForReplacement.push(message);
+      return;
+    }
+    const sqlItems =
+      message.msgtype == 'executeQuery' && !this.isReadOnly() ? this.getScriptRequests(message.sql) : null;
+    if (sqlItems) {
+      this.unconfirmedMessages?.push(message);
+      this.isExecutingScript = true;
+      this.sendToSidecar({ ..._.pick(message, ['msgtype', 'autoCommit', 'limitRows']), sqlItems });
+      return;
+    }
+    this.waitingForReplacement = [message];
+    // nothing was executed yet, when the connection is not confirmed
+    if (!this.isExecutingScript || this.unconfirmedMessages) this.replaceDocumentSession();
+  }
+
+  getScriptRequests(sql) {
+    const items = splitQuery(sql, this.driver.getQuerySplitterOptions('stream')).map(item =>
+      this.driver.createSidecarRequest?.({ msgtype: 'readQuery', sql: item })
+    );
+    return items.every(Boolean) ? items.map(item => ({ text: JSON.stringify(item) })) : null;
+  }
+
+  /** Sessions have no state on the server, all next messages are sent to the JS process. */
+  replaceDocumentSession() {
+    const messages = this.waitingForReplacement;
+    this.waitingForReplacement = null;
+    this.replaceWithJsProcess();
+    this.child.kill();
+    for (const message of messages) this.jsReplacement.send(message);
   }
 
   async translateMessage(message) {
@@ -299,6 +375,8 @@ class RustSidecarProcess extends EventEmitter {
   }
 
   async handleSidecarMessage(message) {
+    // it was replaced, unfinished work is repeated in the JS process
+    if (this.jsReplacement) return;
     switch (message.msgtype) {
       case 'sidecarLog':
         logger[message.level](message.message);
@@ -315,6 +393,11 @@ class RustSidecarProcess extends EventEmitter {
         this.child.stdin.write(JSON.stringify({ msgtype: 'enrichColumnsResponse', columns }) + '\n');
         return;
       }
+      case 'done':
+        this.isExecutingScript = false;
+        this.emit('message', message);
+        if (this.waitingForReplacement) this.replaceDocumentSession();
+        return;
       case 'structure':
         this.setStructure(message.structure);
         break;
