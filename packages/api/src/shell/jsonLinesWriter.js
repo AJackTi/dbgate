@@ -1,6 +1,7 @@
 const { getLogger } = require('dbgate-tools');
 const fs = require('fs');
 const stream = require('stream');
+const { nativeCopyWriter } = require('../utility/rustCopy');
 const logger = getLogger('jsonLinesWriter');
 
 class StringifyStream extends stream.Transform {
@@ -34,9 +35,11 @@ class StringifyStream extends stream.Transform {
  */
 async function jsonLinesWriter({ fileName, encoding = 'utf-8', header = true }) {
   logger.info(`DBGM-00055 Writing file ${fileName}`);
-  const stringify = new StringifyStream({ header });
-  const fileStream = fs.createWriteStream(fileName, encoding);
-  return [stringify, fileStream];
+  return nativeCopyWriter({ type: 'jsonl', fileName, encoding, header }, () => {
+    const stringify = new StringifyStream({ header });
+    const fileStream = fs.createWriteStream(fileName, encoding);
+    return [stringify, fileStream];
+  });
   // stringify.pipe(fileStream);
   // stringify['finisher'] = fileStream;
   // return stringify;

@@ -1,5 +1,7 @@
-const { createBulkInsertStreamBase } = global.DBGATE_PACKAGES['dbgate-tools'];
+const { createBulkInsertStreamBase, getLogger, extractErrorLogData } = global.DBGATE_PACKAGES['dbgate-tools'];
 const _ = require('lodash');
+
+const logger = getLogger('oracleBulkInsert');
 
 /**
  *
@@ -17,6 +19,7 @@ function createOracleBulkInsertStream(driver, stream, dbhan, name, options) {
   });
 
   writable.send = async () => {
+    if (writable.buffer.length == 0) return;
     const dmp = driver.createDumper();
     dmp.putRaw(`INSERT INTO ${fullNameQuoted} (`);
     dmp.putCollection(',', writable.columnNames, col => dmp.putRaw(driver.dialect.quoteIdentifier(col)));
@@ -37,8 +40,14 @@ function createOracleBulkInsertStream(driver, stream, dbhan, name, options) {
     dmp.putRaw(')');
 
     const rows = writable.buffer.map(row => _.mapKeys(row, (v, k) => `c${writable.columnNames.indexOf(k)}`));
-    await dbhan.client.executeMany(dmp.s, rows, { autoCommit: true });
     writable.buffer = [];
+    try {
+      await dbhan.client.executeMany(dmp.s, rows, { autoCommit: true });
+      writable.rowsReporter.add(rows.length);
+    } catch (err) {
+      logger.error(extractErrorLogData(err), 'DBGM-00000 Error during bulk insert, insert stopped');
+      writable.destroy(err);
+    }
   };
 
   return writable;

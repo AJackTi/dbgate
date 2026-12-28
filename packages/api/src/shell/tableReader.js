@@ -1,6 +1,7 @@
 const { quoteFullName, fullNameToString, getLogger } = require('dbgate-tools');
 const requireEngineDriver = require('../utility/requireEngineDriver');
 const { connectUtility } = require('../utility/connectUtility');
+const { nativeCopyReader } = require('../utility/rustCopy');
 const logger = getLogger('tableReader');
 
 /**
@@ -25,26 +26,35 @@ async function tableReader({ connection, systemConnection, pureName, schemaName,
     // @ts-ignore
     logger.info(`DBGM-00064 Reading collection ${fullNameToString(fullName)}`);
     // @ts-ignore
-    return await driver.readQuery(dbhan, JSON.stringify(fullName));
+    return await nativeCopyReader(
+      { type: 'document', connection, connectionMode: 'read', systemConnection, sql: JSON.stringify(fullName) },
+      () => driver.readQuery(dbhan, JSON.stringify(fullName))
+    );
   }
 
-  const table = await driver.analyseSingleObject(dbhan, fullName, 'tables');
   const query = `select * from ${quoteFullName(driver.dialect, fullName)}`;
+  const readQuery = structure =>
+    nativeCopyReader(
+      { type: 'query', connection, connectionMode: 'read', systemConnection, sql: query, structure },
+      () => driver.readQuery(dbhan, query, structure)
+    );
+
+  const table = await driver.analyseSingleObject(dbhan, fullName, 'tables');
   if (table) {
     // @ts-ignore
     logger.info(`DBGM-00065 Reading table ${fullNameToString(table)}`);
     // @ts-ignore
-    return await driver.readQuery(dbhan, query, table);
+    return await readQuery(table);
   }
   const view = await driver.analyseSingleObject(dbhan, fullName, 'views');
   if (view) {
     // @ts-ignore
     logger.info(`DBGM-00066 Reading view ${fullNameToString(view)}`);
     // @ts-ignore
-    return await driver.readQuery(dbhan, query, view);
+    return await readQuery(view);
   }
 
-  return await driver.readQuery(dbhan, query);
+  return await readQuery(undefined);
 }
 
 module.exports = tableReader;

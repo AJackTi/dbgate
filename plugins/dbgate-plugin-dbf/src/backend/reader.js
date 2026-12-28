@@ -3,6 +3,7 @@ const csv = require('csv');
 const fs = require('fs');
 const stream = require('stream');
 const { DBFFile } = require('dbffile');
+const nativeHeader = require('./nativeHeader');
 
 const { getLogger, extractErrorLogData } = global.DBGATE_PACKAGES['dbgate-tools'];
 
@@ -30,7 +31,7 @@ function getFieldType(field) {
     case 'T':
       return 'datetime';
     case 'B':
-      return 'duouble';
+      return 'double';
     case 'M':
       return 'varchar(max)';
     default:
@@ -38,10 +39,24 @@ function getFieldType(field) {
   }
 }
 
+const getColumns = (dbf) =>
+  dbf.fields.map((field) => ({
+    columnName: field.name,
+    dataType: getFieldType(field),
+  }));
+
 async function reader({ fileName, encoding = 'ISO-8859-1', includeDeletedRecords = false, limitRows = undefined }) {
   console.log(`Reading file ${fileName}`);
   const downloadedFile = await dbgateApi.download(fileName);
+  const createStream = () => createJsStream({ downloadedFile, encoding, includeDeletedRecords, limitRows });
+  // not available in older versions of the API
+  if (!dbgateApi.nativeCopyReader) return createStream();
 
+  const getHeader = () => nativeHeader({ fileName: downloadedFile, encoding, includeDeletedRecords, getColumns });
+  return dbgateApi.nativeCopyReader({ type: 'dbf', fileName: downloadedFile, limitRows, getHeader }, createStream);
+}
+
+function createJsStream({ downloadedFile, encoding, includeDeletedRecords, limitRows }) {
   const pass = new stream.PassThrough({
     objectMode: true,
   });
@@ -51,14 +66,15 @@ async function reader({ fileName, encoding = 'ISO-8859-1', includeDeletedRecords
       // Open the DBF file
       const dbf = await DBFFile.open(downloadedFile, { encoding, includeDeletedRecords });
 
-      const columns = dbf.fields.map((field) => ({
-        columnName: field.name,
-        dataType: getFieldType(field),
-      }));
+      // the library would return random rows
+      const { size } = await fs.promises.stat(downloadedFile);
+      if (size < dbf._headerLength + dbf.recordCount * dbf._recordLength) {
+        throw new Error('DBGM-00000 DBF file is not complete');
+      }
 
       pass.write({
         __isStreamHeader: true,
-        columns,
+        columns: getColumns(dbf),
       });
 
       let readedRows = 0;
@@ -76,7 +92,7 @@ async function reader({ fileName, encoding = 'ISO-8859-1', includeDeletedRecords
     } catch (error) {
       // If any error occurs, destroy the stream with the error
       logger.error(extractErrorLogData(error), 'DBGM-00187 Error reading DBF file');
-      pass.end();
+      pass.destroy(error);
     }
   })();
 

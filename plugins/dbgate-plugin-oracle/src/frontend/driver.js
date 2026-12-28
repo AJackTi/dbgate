@@ -103,7 +103,8 @@ const oracleDriver = {
   // showConnectionField: (field, values) =>
   //   ['server', 'port', 'user', 'password', 'defaultDatabase', 'singleDatabase'].includes(field),
   getQuerySplitterOptions: () => oracleSplitterOptions,
-  readOnlySessions: true,
+  // there is no reliable read-only mode of a session, DDL commits also a read-only transaction
+  readOnlySessions: false,
   supportsTransactions: true,
   implicitTransactions: true,
 
@@ -171,7 +172,7 @@ END trigger_name;
     return dialect;
   },
 
-  showConnectionTab: field => field == 'sshTunnel',
+  showConnectionTab: field => ['sshTunnel', 'ssl'].includes(field),
 
   dialectByVersion(version) {
     if (version && version.versionMajor < 12) {

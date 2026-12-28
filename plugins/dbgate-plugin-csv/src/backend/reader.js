@@ -136,16 +136,24 @@ async function reader({ fileName, encoding = 'utf-8', header = true, delimiter, 
       delimiter = Object.keys(delimiterCounts).reduce((a, b) => (delimiterCounts[a] > delimiterCounts[b] ? a : b), ',');
     }
   }
-  const csvStream = csv.parse({
-    // @ts-ignore
-    delimiter,
-    skip_lines_with_error: true,
-    to_line: limitRows ? limitRows + 1 : undefined,
-    ltrim: true,
-  });
-  const fileStream = fs.createReadStream(downloadedFile, encoding);
-  const csvPrepare = new CsvPrepareStream({ header });
-  return [fileStream, new StripUtf8BomTransform(), csvStream, csvPrepare];
+  const createStreams = () => {
+    const csvStream = csv.parse({
+      // @ts-ignore
+      delimiter,
+      skip_lines_with_error: true,
+      to_line: limitRows ? limitRows + 1 : undefined,
+      ltrim: true,
+    });
+    const fileStream = fs.createReadStream(downloadedFile, encoding);
+    const csvPrepare = new CsvPrepareStream({ header });
+    return [fileStream, new StripUtf8BomTransform(), csvStream, csvPrepare];
+  };
+  // not available in older versions of the API
+  if (!dbgateApi?.nativeCopyReader) return createStreams();
+  return dbgateApi.nativeCopyReader(
+    { type: 'csv', fileName: downloadedFile, encoding, header, delimiter, limitRows },
+    createStreams
+  );
   // fileStream.pipe(csvStream);
   // csvStream.pipe(csvPrepare);
   // return csvPrepare;

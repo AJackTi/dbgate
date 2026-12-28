@@ -1,6 +1,7 @@
 const requireEngineDriver = require('../utility/requireEngineDriver');
 const { connectUtility } = require('../utility/connectUtility');
 const { getLogger } = require('dbgate-tools');
+const { nativeCopyReader } = require('../utility/rustCopy');
 const logger = getLogger('queryReader');
 
 /**
@@ -37,9 +38,16 @@ async function queryReader({
   }
   const dbhan = systemConnection || (await connectUtility(driver, connection, queryType == 'json' ? 'read' : 'script'));
 
-  const reader =
-    queryType == 'json' ? await driver.readJsonQuery(dbhan, query) : await driver.readQuery(dbhan, query || sql);
-  return reader;
+  if (queryType == 'json') {
+    return await nativeCopyReader(
+      { type: 'document', connection, connectionMode: 'read', systemConnection, query },
+      () => driver.readJsonQuery(dbhan, query)
+    );
+  }
+  return await nativeCopyReader(
+    { type: 'query', connection, connectionMode: 'script', systemConnection, sql: query || sql },
+    () => driver.readQuery(dbhan, query || sql)
+  );
 }
 
 module.exports = queryReader;

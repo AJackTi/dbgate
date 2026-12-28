@@ -778,8 +778,7 @@ const drivers = driverBases.map(driverBase => ({
     });
 
     query.on('error', error => {
-      console.error(error);
-      pass.end();
+      pass.destroy(error);
     });
 
     dbhan.client.query(query);

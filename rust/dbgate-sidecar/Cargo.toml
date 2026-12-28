@@ -1,0 +1,34 @@
+[package]
+name = "dbgate-sidecar"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]
+aes = "0.8"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crc32fast = "1"
+encoding_rs = "0.8.44"
+flate2 = "1"
+fallible-iterator = "0.2"
+memchr = "2"
+md-5 = "0.11"
+postgres-protocol = "0.6"
+regex-lite = "0.1.9"
+ring = "0.17"
+rsa = { version = "0.9", default-features = false, features = ["std", "pem", "getrandom"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ryu-js = "1"
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+sha1 = "0.10"
+sha2 = "0.10"
+stringprep = "0.1"
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
+
+[build-dependencies]
+cc = "1"

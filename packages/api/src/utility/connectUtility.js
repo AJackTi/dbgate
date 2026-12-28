@@ -199,6 +199,7 @@ function getRestAuthFromConnection(connection) {
 }
 
 module.exports = {
+  loadConnection,
   extractConnectionSslParams,
   decryptCloudConnection,
   createConnectionHttpClient,

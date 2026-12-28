@@ -83,19 +83,24 @@ function writeChunkFile(filePath, rows) {
 }
 
 // Min-heap used for k-way merge.  Each item stored in the heap is
-// { row: object, iter: AsyncGenerator }.
+// { row: object, iter: AsyncGenerator, index: number }. Equal rows are ordered by the index of their
+// file, so that the sort is stable.
 class _SortMinHeap {
   constructor(comparator) {
     this._data = [];
     this._cmp = comparator;
   }
   get size() { return this._data.length; }
+  _isLess(a, b) {
+    const res = this._cmp(a.row, b.row);
+    return res < 0 || (res === 0 && a.index < b.index);
+  }
   push(item) {
     this._data.push(item);
     let i = this._data.length - 1;
     while (i > 0) {
       const p = (i - 1) >> 1;
-      if (this._cmp(this._data[i].row, this._data[p].row) < 0) {
+      if (this._isLess(this._data[i], this._data[p])) {
         [this._data[i], this._data[p]] = [this._data[p], this._data[i]];
         i = p;
       } else break;
@@ -110,8 +115,8 @@ class _SortMinHeap {
       for (;;) {
         const l = 2 * i + 1, r = 2 * i + 2, n = this._data.length;
         let min = i;
-        if (l < n && this._cmp(this._data[l].row, this._data[min].row) < 0) min = l;
-        if (r < n && this._cmp(this._data[r].row, this._data[min].row) < 0) min = r;
+        if (l < n && this._isLess(this._data[l], this._data[min])) min = l;
+        if (r < n && this._isLess(this._data[r], this._data[min])) min = r;
         if (min === i) break;
         [this._data[i], this._data[min]] = [this._data[min], this._data[i]];
         i = min;
@@ -146,9 +151,9 @@ async function mergeBatch(inputFiles, outfile, comparator) {
         reject(err);
       };
 
-      const advance = async iter => {
+      const advance = async (iter, index) => {
         const { value, done } = await iter.next();
-        if (!done) heap.push({ row: value, iter });
+        if (!done) heap.push({ row: value, iter, index });
       };
 
       const drain = async () => {
@@ -157,11 +162,11 @@ async function mergeBatch(inputFiles, outfile, comparator) {
 
           while (heap.size > 0) {
             if (settled) return;
-            const { row, iter } = heap.pop();
+            const { row, iter, index } = heap.pop();
             const line = JSON.stringify(row) + '\n';
             const ok = ws.write(line);
             if (!ok) await new Promise(r => ws.once('drain', r));
-            await advance(iter);
+            await advance(iter, index);
           }
 
           if (settled) return;

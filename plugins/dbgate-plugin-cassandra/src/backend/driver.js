@@ -174,15 +174,7 @@ const driver = {
     });
 
     strm.on('error', (err) => {
-      const { line } = extractLineFromError(err);
-
-      pass.info({
-        message: err.toString(),
-        time: new Date(),
-        severity: 'error',
-        line,
-      });
-      pass.end();
+      pass.destroy(err);
     });
 
     return pass;

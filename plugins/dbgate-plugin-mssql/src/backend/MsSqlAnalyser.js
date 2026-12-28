@@ -139,7 +139,7 @@ class MsSqlAnalyser extends DatabaseAnalyser {
     const columnsRows = await this.analyserQuery('columns', ['tables']);
     const columns = columnsRows.rows.map(getColumnInfo);
     const baseColumnsRows = await this.analyserQuery('baseColumns', ['tables']);
-    const baseColumns = baseColumnsRows.rows.map(getColumnInfo);
+    const baseColumns = baseColumnsRows.rows;
     this.feedback({ analysingMessage: 'DBGM-00207 Loading primary keys' });
     const pkColumnsRows = await this.analyserQuery('primaryKeys', ['tables']);
     this.feedback({ analysingMessage: 'DBGM-00208 Loading foreign keys' });
@@ -154,7 +154,7 @@ class MsSqlAnalyser extends DatabaseAnalyser {
     const tableSizesDict = _.mapValues(_.keyBy(tableSizes.rows, 'objectId'), 'tableRowCount');
 
     this.feedback({ analysingMessage: 'DBGM-00212 Loading SQL code' });
-    const sqlCodeRows = await this.analyserQuery('loadSqlCode', ['views', 'procedures', 'functions', 'triggers']);
+    const sqlCodeRows = await this.analyserQuery('loadSqlCode', ['views', 'procedures', 'functions']);
     const getCreateSql = row =>
       sqlCodeRows.rows
         .filter(x => x.pureName == row.pureName && x.schemaName == row.schemaName)
@@ -288,7 +288,8 @@ class MsSqlAnalyser extends DatabaseAnalyser {
       if (!field || !res[field]) continue;
 
       res[field].push({
-        objectId,
+        // the same ID as from _runAnalysis
+        objectId: field == 'triggers' ? `triggers:${objectId}` : objectId,
         contentHash: createObjectContentHash(field, item, baseColumns),
         schemaName,
         pureName,

@@ -238,7 +238,15 @@ const drivers = driverBases.map(driverBase => ({
       // multipleStatements: true,
     };
 
+    if (!options.password) {
+      // mysql2 encrypts also an empty password, which is refused by the server
+      options.authPlugins = { sha256_password: () => () => Buffer.from([0]) };
+    }
+
     const client = mysql2.createConnection(options);
+    await new Promise((resolve, reject) => {
+      client.connect(err => (err ? reject(err) : resolve(null)));
+    });
     const dbhan = {
       client,
       database,
@@ -300,6 +308,12 @@ const drivers = driverBases.map(driverBase => ({
         if (error) {
           reject(error);
           return;
+        }
+        // CALL returns more results, the first one with columns is used
+        const resultIndex = _.isArray(fields) ? fields.findIndex(x => _.isArray(x)) : -1;
+        if (resultIndex >= 0) {
+          results = results[resultIndex];
+          fields = fields[resultIndex];
         }
         const columns = extractColumns(fields);
         resolve({
@@ -392,6 +406,7 @@ const drivers = driverBases.map(driverBase => ({
       })
       .on('fields', fields => {
         columns = extractColumns(fields);
+        if (!columns) return;
         pass.write({
           __isStreamHeader: true,
           engine: driverBase.engine,
@@ -399,7 +414,8 @@ const drivers = driverBases.map(driverBase => ({
         });
       })
       .on('result', row => {
-        if (isClosed) return;
+        // summary of a command without a result, eg. after CALL
+        if (isClosed || !columns || !_.isArray(row)) return;
         if (!pass.write(modifyRow(zipDataRow(row, columns), columns))) {
           isPaused = true;
           dbhan.client.pause();

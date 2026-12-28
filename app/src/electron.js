@@ -23,6 +23,14 @@ const { getErrorCategory } = require('./errorCategory');
 
 // require('@electron/remote/main').initialize();
 
+// The Rust sidecar is used by default in the desktop app, 0 switches it off. See rust/README.md
+if (process.env.DBGATE_RUST_SIDECAR == null) process.env.DBGATE_RUST_SIDECAR = '1';
+
+// The file is missing, when the app is built without "publish" in package.json. Updates are then not available, so that
+// this build is not replaced by the official one.
+const areUpdatesAvailable =
+  autoUpdater.isUpdaterActive() && fs.existsSync(path.join(process.resourcesPath, 'app-update.yml'));
+
 const configRootPath = path.join(app.getPath('userData'), 'config-root.json');
 // Crashes cannot be sent from a dying process, they are recorded here and reported by the
 // frontend when the window runs again. Only the action and the error category are stored.
@@ -274,10 +282,10 @@ ipcMain.on('app-started', async (event, arg) => {
   if (initialConfig['winIsMaximized']) {
     mainWindow.webContents.send('setIsMaximized', true);
   }
-  if (autoUpdater.isUpdaterActive()) {
+  if (areUpdatesAvailable) {
     mainWindow.webContents.send('setAppUpdaterActive');
   }
-  if (!process.env.DEVMODE) {
+  if (!process.env.DEVMODE && areUpdatesAvailable) {
     if (settingsJson['app.autoUpdateMode'] != 'skip') {
       autoUpdater.autoDownload = settingsJson['app.autoUpdateMode'] == 'download';
       autoUpdater.checkForUpdates();

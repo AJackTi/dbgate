@@ -4,6 +4,10 @@ const driverBase = require('../frontend/driver');
 const Analyser = require('./Analyser');
 const { createClient } = require('@clickhouse/client');
 const createBulkInsertStream = require('./createBulkInsertStream');
+const { readResult } = require('./readResult');
+
+// user with the read-only profile cannot change settings
+const READONLY_ERROR = '164';
 
 /** @type {import('dbgate-types').EngineDriver} */
 const driver = {
@@ -39,28 +43,27 @@ const driver = {
         query,
         format: 'JSONCompactEachRowWithNamesAndTypes',
       };
+      let resultSet;
       if (commandTimeout) {
-        queryOptions.settings = { max_execution_time: Math.ceil(parseInt(commandTimeout) / 1000) };
+        const settings = { max_execution_time: Math.ceil(parseInt(commandTimeout) / 1000) };
+        try {
+          resultSet = await dbhan.client.query({ ...queryOptions, clickhouse_settings: settings });
+        } catch (err) {
+          if (err.code != READONLY_ERROR) throw err;
+        }
       }
-      const resultSet = await dbhan.client.query(queryOptions);
+      resultSet ??= await dbhan.client.query(queryOptions);
 
-      const dataSet = await resultSet.json();
-      if (!dataSet?.[0]) {
-        return {
-          rows: [],
-          columns: [],
-        };
-      }
-
-      const columns = dataSet[0].map((columnName, i) => ({
-        columnName,
-        dataType: dataSet[1][i],
-      }));
-
-      return {
-        rows: dataSet.slice(2).map((row) => _.zipObject(dataSet[0], row)),
-        columns,
-      };
+      const result = { rows: [], columns: [] };
+      await readResult(resultSet, {
+        onColumns: (columns) => {
+          result.columns = columns;
+        },
+        onRow: (row) => {
+          result.rows.push(row);
+        },
+      });
+      return result;
     }
   },
   // called in query console
@@ -88,46 +91,19 @@ const driver = {
         format: 'JSONCompactEachRowWithNamesAndTypes',
       });
 
-      let columnNames = null;
-      let dataTypes = null;
-
-      const strm = resultSet.stream();
-
-      strm.on('data', (rows) => {
-        rows.forEach((row) => {
-          const json = row.json();
-          if (!columnNames) {
-            columnNames = json;
-            return;
-          }
-          if (!dataTypes) {
-            dataTypes = json;
-
-            const columns = columnNames.map((columnName, i) => ({
-              columnName,
-              dataType: dataTypes[i],
-            }));
-
-            options.recordset(columns);
-            return;
-          }
-          const data = _.zipObject(columnNames, json);
-          options.row(data);
+      try {
+        await readResult(resultSet, {
+          onColumns: (columns) => options.recordset(columns),
+          onRow: (row) => options.row(row),
         });
-      });
-
-      strm.on('end', () => {
-        options.done();
-      });
-
-      strm.on('error', (err) => {
+      } catch (err) {
         options.info({
           message: err.toString(),
           time: new Date(),
           severity: 'error',
         });
-        options.done();
-      });
+      }
+      options.done();
     } catch (err) {
       const mLine = err.message.match(/\(line (\d+)\,/);
       let line = undefined;
@@ -156,44 +132,28 @@ const driver = {
       format: 'JSONCompactEachRowWithNamesAndTypes',
     });
 
-    let columnNames = null;
-    let dataTypes = null;
+    const write = (row) => {
+      if (pass.destroyed) throw new Error('DBGM-00000 Reading of the result was cancelled');
+      if (!pass.write(row)) {
+        return new Promise((resolve) => {
+          const finish = () => {
+            pass.off('drain', finish);
+            pass.off('close', finish);
+            resolve();
+          };
+          pass.on('drain', finish);
+          pass.on('close', finish);
+        });
+      }
+    };
 
-    const strm = resultSet.stream();
-
-    strm.on('data', (rows) => {
-      rows.forEach((row) => {
-        const json = row.json();
-        if (!columnNames) {
-          columnNames = json;
-          return;
-        }
-        if (!dataTypes) {
-          dataTypes = json;
-
-          const columns = columnNames.map((columnName, i) => ({
-            columnName,
-            dataType: dataTypes[i],
-          }));
-
-          pass.write({
-            __isStreamHeader: true,
-            ...(structure || { columns }),
-          });
-          return;
-        }
-        const data = _.zipObject(columnNames, json);
-        pass.write(data);
-      });
-    });
-
-    strm.on('end', () => {
-      pass.end();
-    });
-
-    strm.on('error', (err) => {
-      pass.end();
-    });
+    readResult(resultSet, {
+      onColumns: (columns) => write({ __isStreamHeader: true, ...(structure || { columns }) }),
+      onRow: write,
+    }).then(
+      () => pass.end(),
+      (err) => pass.destroy(err)
+    );
 
     return pass;
   },

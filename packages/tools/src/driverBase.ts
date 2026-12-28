@@ -6,7 +6,7 @@ import { dumpSqlSelect, Select } from 'dbgate-sqltree';
 import { EngineDriver, QueryResult, RunScriptOptions } from 'dbgate-types';
 import { detectSqlFilterBehaviour } from './detectSqlFilterBehaviour';
 import { getLogger } from './getLogger';
-import { getLimitedQuery } from './stringTools';
+import { extractErrorLogData, getLimitedQuery } from './stringTools';
 
 const logger = getLogger('driverBase');
 
@@ -98,7 +98,7 @@ export const driverBase = {
   },
   async script(pool, sql, options: RunScriptOptions) {
     if (options?.useTransaction && this.supportsTransactions) {
-      runCommandOnDriver(pool, this, dmp => dmp.beginTransaction());
+      await runCommandOnDriver(pool, this, dmp => dmp.beginTransaction());
     }
     for (const sqlItem of splitQuery(sql, this.getQuerySplitterOptions('script'))) {
       try {
@@ -108,13 +108,17 @@ export const driverBase = {
         await this.query(pool, sqlItem, { discardResult: true, ...options?.queryOptions });
       } catch (err) {
         if (options?.useTransaction && this.supportsTransactions) {
-          runCommandOnDriver(pool, this, dmp => dmp.rollbackTransaction());
+          try {
+            await runCommandOnDriver(pool, this, dmp => dmp.rollbackTransaction());
+          } catch (rollbackError) {
+            logger.error(extractErrorLogData(rollbackError), 'DBGM-00000 Error in transaction rollback');
+          }
         }
         throw err;
       }
     }
     if (options?.useTransaction && this.supportsTransactions) {
-      runCommandOnDriver(pool, this, dmp => dmp.commitTransaction());
+      await runCommandOnDriver(pool, this, dmp => dmp.commitTransaction());
     }
   },
   async operation(pool, operation, options: RunScriptOptions) {

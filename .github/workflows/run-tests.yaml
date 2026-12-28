@@ -13,6 +13,41 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  rust-sidecar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Use Node.js 24.x
+        uses: actions/setup-node@v1
+        with:
+          node-version: 24.x
+      - uses: actions/checkout@v3
+        with:
+          fetch-depth: 1
+      - name: yarn install
+        run: |
+          yarn install
+      - name: Check formatting
+        run: |
+          cd rust
+          rustup toolchain install
+          cargo fmt --check
+      - name: Clippy
+        if: always()
+        run: |
+          cd rust
+          cargo clippy --release --locked --all-targets -- -D warnings
+      - name: Rust unit tests
+        if: always()
+        run: |
+          cd rust
+          cargo test --release --locked
+      - name: Comparison with JS implementation
+        if: always()
+        run: |
+          yarn build:plugins:backend
+          cd rust
+          cargo build --release --locked
+          node --test --test-force-exit test/sqltree.test.js test/sqlite.test.js test/jsl.test.js test/formats.test.js
   all-tests:
     runs-on: ubuntu-latest
     steps:

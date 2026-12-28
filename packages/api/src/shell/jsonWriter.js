@@ -3,6 +3,7 @@ const fs = require('fs');
 const stream = require('stream');
 const _ = require('lodash');
 
+const { nativeCopyWriter } = require('../utility/rustCopy');
 const logger = getLogger('jsonArrayWriter');
 
 class StringifyStream extends stream.Transform {
@@ -97,9 +98,11 @@ class StringifyStream extends stream.Transform {
  */
 async function jsonWriter({ fileName, jsonStyle, keyField = '_key', rootField, encoding = 'utf-8' }) {
   logger.info(`DBGM-00057 Writing file ${fileName}`);
-  const stringify = new StringifyStream({ jsonStyle, keyField, rootField });
-  const fileStream = fs.createWriteStream(fileName, encoding);
-  return [stringify, fileStream];
+  return nativeCopyWriter({ type: 'json', fileName, encoding, jsonStyle, keyField, rootField }, () => {
+    const stringify = new StringifyStream({ jsonStyle, keyField, rootField });
+    const fileStream = fs.createWriteStream(fileName, encoding);
+    return [stringify, fileStream];
+  });
   // stringify.pipe(fileStream);
   // stringify['finisher'] = fileStream;
   // return stringify;

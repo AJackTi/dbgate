@@ -10,6 +10,7 @@ const processArgs = require('../utility/processArgs');
 const { appdir } = require('../utility/directories');
 const { getLogger, extractErrorLogData, removeSqlFrontMatter } = require('dbgate-tools');
 const pipeForkLogs = require('../utility/pipeForkLogs');
+const { startConnectionProcess } = require('../utility/rustSidecar');
 const config = require('./config');
 const { sendToAuditLog } = require('../utility/auditlog');
 const {
@@ -208,22 +209,24 @@ module.exports = {
     const sesid = crypto.randomUUID();
     const connection = await connections.getCore({ conid });
     const globalSettings = await config.getSettings();
-    const subprocess = fork(
-      global['API_PACKAGE'] || process.argv[1],
-      [
-        '--is-forked-api',
-        '--start-process',
-        'sessionProcess',
-        ...processArgs.getPassArgs(),
-        // ...process.argv.slice(3),
-      ],
-      {
-        env: {
-          ...process.env,
-          NODE_NO_WARNINGS: globalSettings?.['behaviour.useDiagnosticTools'] === true ? '0' : '1',
-        },
-        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      }
+    const subprocess = startConnectionProcess('sessionProcess', connection, () =>
+      fork(
+        global['API_PACKAGE'] || process.argv[1],
+        [
+          '--is-forked-api',
+          '--start-process',
+          'sessionProcess',
+          ...processArgs.getPassArgs(),
+          // ...process.argv.slice(3),
+        ],
+        {
+          env: {
+            ...process.env,
+            NODE_NO_WARNINGS: globalSettings?.['behaviour.useDiagnosticTools'] === true ? '0' : '1',
+          },
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        }
+      )
     );
     pipeForkLogs(subprocess);
     const newOpened = {

@@ -1,8 +1,10 @@
 const fs = require('fs');
 const stream = require('stream');
-const { getLogger } = global.DBGATE_PACKAGES['dbgate-tools'];
+const { getLogger, getObjectJson } = global.DBGATE_PACKAGES['dbgate-tools'];
 
 const logger = getLogger('xmlWriter');
+
+let dbgateApi;
 
 function escapeXml(value) {
   return value.replace(/[<>&'"]/g, function (c) {
@@ -27,30 +29,19 @@ class StringifyStream extends stream.Transform {
     this.itemElementName = itemElementName || 'row';
     this.rootElementName = rootElementName || 'root';
 
-    this.startElement(this.rootElementName);
-    this.push('\n');
-  }
-
-  startElement(element) {
-    this.push('<');
-    this.push(element);
-    this.push('>');
-  }
-
-  endElement(element) {
-    this.push('</');
-    this.push(element);
-    this.push('>\n');
+    this.push(`<${this.rootElementName}>\n`);
   }
 
   elementValue(element, value) {
-    this.startElement(element);
-    if (value?.$binary?.base64) {
+    if (typeof value?.$binary?.base64 == 'string') {
       const buffer = Buffer.from(value.$binary.base64, 'base64');
-      value = '0x' +buffer.toString('hex').toUpperCase();
+      value = '0x' + buffer.toString('hex').toUpperCase();
+    } else if (value?.$decimal != null || value?.$bigint != null) {
+      value = value.$decimal ?? value.$bigint;
+    } else {
+      value = getObjectJson(value) ?? value;
     }
-    this.push(escapeXml(`${value}`));
-    this.endElement(element);
+    return `<${element}>${escapeXml(`${value}`)}</${element}>\n`;
   }
 
   _transform(chunk, encoding, done) {
@@ -58,29 +49,37 @@ class StringifyStream extends stream.Transform {
       done();
       return;
     }
-    this.startElement(this.itemElementName);
-    this.push('\n');
+    // more calls of push would be much slower
+    let xml = `<${this.itemElementName}>\n`;
     for (const key of Object.keys(chunk)) {
-      this.elementValue(key, chunk[key]);
+      xml += this.elementValue(key, chunk[key]);
     }
-    this.endElement(this.itemElementName);
+    this.push(`${xml}</${this.itemElementName}>\n`);
     done();
   }
 
   _final(callback) {
-    this.endElement(this.rootElementName);
+    this.push(`</${this.rootElementName}>\n`);
     callback();
   }
 }
 
 async function writer({ fileName, encoding = 'utf-8', itemElementName, rootElementName }) {
   logger.info(`DBGM-00144 Writing file ${fileName}`);
-  const stringify = new StringifyStream({ itemElementName, rootElementName });
-  const fileStream = fs.createWriteStream(fileName, encoding);
-  return [stringify, fileStream];
-  // stringify.pipe(fileStream);
-  // stringify['finisher'] = fileStream;
-  // return stringify;
+  const createStreams = () => [
+    new StringifyStream({ itemElementName, rootElementName }),
+    fs.createWriteStream(fileName, encoding),
+  ];
+  // not available in older versions of the API
+  if (!dbgateApi?.nativeCopyWriter) return createStreams();
+  return dbgateApi.nativeCopyWriter(
+    { type: 'xml', fileName, encoding, itemElementName, rootElementName },
+    createStreams
+  );
 }
+
+writer.initialize = (dbgateEnv) => {
+  dbgateApi = dbgateEnv.dbgateApi;
+};
 
 module.exports = writer;
