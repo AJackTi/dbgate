@@ -1,0 +1,234 @@
+//! Interface between processes and database drivers.
+
+use std::fmt;
+use std::io;
+
+use serde_json::{json, Map, Value};
+
+use crate::ipc;
+use crate::sqltree::Dialect;
+use crate::tls::TlsOptions;
+use crate::{mysql, pg};
+
+/// Error or notice sent by the server.
+#[derive(Debug, Clone, Default)]
+pub struct DbMessage {
+    pub fields: Map<String, Value>,
+}
+
+impl DbMessage {
+    pub fn from_text(text: &str) -> DbMessage {
+        let mut fields = Map::new();
+        fields.insert("message".into(), json!(text));
+        DbMessage { fields }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.fields.get(name).and_then(Value::as_str)
+    }
+
+    pub fn message(&self) -> &str {
+        self.get("message").unwrap_or("Unknown database error")
+    }
+}
+
+#[derive(Debug)]
+pub enum DbError {
+    /// Statement failed, connection is still usable.
+    Db(DbMessage),
+    /// Connection is broken.
+    Connection(String),
+}
+
+impl DbError {
+    pub fn from_text(text: &str) -> DbError {
+        DbError::Db(DbMessage::from_text(text))
+    }
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DbError::Db(msg) => f.write_str(msg.message()),
+            DbError::Connection(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<io::Error> for DbError {
+    fn from(err: io::Error) -> Self {
+        DbError::Connection(err.to_string())
+    }
+}
+
+pub enum ConnectFailure {
+    Error(DbError),
+    /// This database has to be handled by the JS driver.
+    Unsupported(String),
+}
+
+impl From<DbError> for ConnectFailure {
+    fn from(err: DbError) -> Self {
+        ConnectFailure::Error(err)
+    }
+}
+
+/// Received row, valid only when it is being processed.
+pub trait Row {
+    /// Appends the row as a JSON object.
+    fn write_json(&self, out: &mut Vec<u8>);
+}
+
+/// Receives results of a streamed query. There is no way to cancel it, parent process kills this process instead.
+pub trait ResultHandler {
+    /// Starts a new result, all following rows belong to it.
+    fn recordset(&mut self, columns: &Value, include_engine: bool);
+    fn row(&mut self, row: &dyn Row);
+    fn rows_affected(&mut self, _count: u64) {}
+    fn notice(&mut self, _notice: DbMessage) {}
+    fn database_changed(&mut self, _name: &str) {}
+    /// Called when the server has not sent anything for a while.
+    fn idle(&mut self) {}
+}
+
+/// Result of a query as JSON text. Rows can be big, they are never parsed in this process.
+pub struct JsonResult {
+    pub rows: Vec<u8>,
+    pub columns: Value,
+}
+
+pub type Feedback<'a> = &'a mut dyn FnMut(Value);
+
+/// Opened database connection.
+pub trait Driver {
+    fn engine(&self) -> &'static str;
+    fn dialect(&self) -> Dialect;
+    fn isolation_levels(&self) -> &'static [&'static str];
+    fn begin_transaction_sql(&self) -> &'static str;
+    /// Sets level which was already checked.
+    fn isolation_level_sql(&self, level: &str) -> String;
+
+    /// Detects a connection closed by the server while no query is running.
+    fn check_alive(&mut self) -> Result<(), DbError>;
+    /// Runs SQL and ignores its results.
+    fn execute(&mut self, sql: &str) -> Result<(), DbError>;
+    fn query(&mut self, sql: &str, timeout_ms: Option<i64>) -> Result<JsonResult, DbError>;
+    /// Query from the SQL editor.
+    fn stream(&mut self, sql: &str, handler: &mut dyn ResultHandler) -> Result<(), DbError>;
+    /// Query read into a file, only its first result is used.
+    fn read(&mut self, sql: &str, handler: &mut dyn ResultHandler) -> Result<(), DbError>;
+    fn reports_reader_errors(&self) -> bool {
+        true
+    }
+    /// Line in `sql` where the error is reported.
+    fn error_line(&self, sql: &str, err: &DbError) -> Option<u64>;
+
+    fn version(&mut self) -> Result<Value, DbError>;
+    fn list_schemas(&mut self) -> Result<Value, DbError>;
+    /// Returns None if nothing was changed since `previous`.
+    fn analyse(
+        &mut self,
+        database: &str,
+        version: &Value,
+        previous: Option<&Value>,
+        feedback: Feedback,
+    ) -> Result<Option<Value>, DbError>;
+
+    /// Port of createColumnViewExpression
+    fn view_expression(&self, data_type: &str, column: &Value) -> Option<Value>;
+}
+
+impl dyn Driver {
+    pub fn set_isolation_level(&mut self, level: &str) -> Result<(), DbError> {
+        let levels = self.isolation_levels();
+        if !levels.contains(&level) {
+            return Err(DbError::Connection(format!(
+                "Isolation level \"{level}\" is not supported. Supported levels: {}",
+                levels.join(", ")
+            )));
+        }
+        self.execute(&self.isolation_level_sql(level))
+    }
+
+    /// Statements were split by the parent process.
+    pub fn run_script(
+        &mut self,
+        statements: &[Value],
+        use_transaction: bool,
+    ) -> Result<(), DbError> {
+        if use_transaction {
+            self.execute(self.begin_transaction_sql())?;
+        }
+        for statement in statements.iter().filter_map(Value::as_str) {
+            if let Err(err) = self.execute(statement) {
+                if use_transaction {
+                    let _ = self.execute("ROLLBACK");
+                }
+                return Err(err);
+            }
+        }
+        if use_transaction {
+            self.execute("COMMIT")?;
+        }
+        Ok(())
+    }
+}
+
+/// Non-empty text or number
+pub fn text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(x) if !x.is_empty() => Some(x.clone()),
+        Value::Number(x) => Some(x.to_string()),
+        _ => None,
+    }
+}
+
+pub fn tls_options(
+    connection: &Value,
+    verify_identity: bool,
+) -> Result<Option<TlsOptions>, DbError> {
+    let ssl = &connection["ssl"];
+    if !ssl.is_object() {
+        return Ok(None);
+    }
+    let ca_pem = match ssl["caFile"].as_str() {
+        Some(file) => Some(
+            std::fs::read(file)
+                .map_err(|e| DbError::Connection(format!("Cannot read {file}: {e}")))?,
+        ),
+        None => None,
+    };
+    Ok(Some(TlsOptions {
+        ca_pem,
+        // the same default as in Node
+        reject_unauthorized: ssl["rejectUnauthorized"] != json!(false),
+        verify_identity,
+    }))
+}
+
+/// `connection` was resolved by the parent process: decrypted, with SSH tunnel address and SSL parameters.
+pub fn open(connection: &Value) -> Result<Box<dyn Driver>, ConnectFailure> {
+    // eg. SSH tunnel failed
+    if let Some(error) = connection["error"].as_str() {
+        return Err(DbError::Connection(error.to_string()).into());
+    }
+    let mut driver: Box<dyn Driver> = match connection["engine"].as_str().unwrap_or_default() {
+        pg::driver::ENGINE => Box::new(pg::driver::PgDriver::open(connection)?),
+        mysql::driver::MYSQL_ENGINE => Box::new(mysql::driver::MysqlDriver::open(
+            connection,
+            mysql::driver::MYSQL_ENGINE,
+        )?),
+        mysql::driver::MARIADB_ENGINE => Box::new(mysql::driver::MysqlDriver::open(
+            connection,
+            mysql::driver::MARIADB_ENGINE,
+        )?),
+        other => {
+            return Err(ConnectFailure::Unsupported(format!("engine {other}")));
+        }
+    };
+    if let Some(level) = text(&connection["defaultIsolationLevel"]) {
+        driver.set_isolation_level(&level)?;
+    }
+    ipc::send(json!({ "msgtype": "sidecarConnected" }));
+    Ok(driver)
+}

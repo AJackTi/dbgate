@@ -1,12 +1,58 @@
-// Compares JS processes with the Rust sidecar. Usage: API_BUNDLE=packages/api/dist/bundle.js node rust/test/benchmark.js
+// Compares JS processes with the Rust sidecar, see rust/README.md. Usage: node benchmark.js [postgres|mysql|mariadb]
 const fs = require('fs');
 const path = require('path');
-const { TestProcess, psql } = require('./harness');
+const { TestProcess, psql, connection: postgresConnection, mysqlServers } = require('./harness');
 
 const database = `sidecar_bench_${process.pid}`;
 const RUNS = Number(process.env.RUNS || 5);
 const SESSION_ROWS = 500000;
 const QUERY_ROWS = 50000;
+
+const engineName = process.argv[2] || 'postgres';
+const mysqlServer = mysqlServers.find(x => x.name == engineName);
+if (engineName != 'postgres' && !mysqlServer) throw new Error(`Server ${engineName} is not configured`);
+const connection = mysqlServer?.connection ?? postgresConnection;
+
+async function createPostgresDatabase() {
+  psql('postgres', ['-c', `CREATE DATABASE ${database}`]);
+  psql(database, [
+    '-c',
+    `CREATE TABLE bench AS SELECT x AS id, 'name ' || x AS name, md5(x::text) AS hash, x * 1.25 AS price,
+         x::bigint * 1000 AS big, x % 3 = 0 AS flag, timestamp '2024-01-01' + x * interval '1 minute' AS created,
+         CASE WHEN x % 5 = 0 THEN NULL ELSE x / 7.0::float8 END AS ratio
+       FROM generate_series(1, ${SESSION_ROWS}) x`,
+    '-c',
+    `DO $$ BEGIN FOR i IN 1..200 LOOP
+         EXECUTE format('CREATE TABLE t_%s (id serial PRIMARY KEY, a int, b varchar(20), c timestamp, d numeric(10,2))', i);
+       END LOOP; END $$`,
+    '-c',
+    'VACUUM ANALYZE bench',
+  ]);
+  return () => psql('postgres', ['-c', `DROP DATABASE ${database} WITH (FORCE)`]);
+}
+
+async function createMysqlDatabase() {
+  const client = await mysqlServer.connectClient();
+  await client.query(`CREATE DATABASE ${database}; USE ${database}`);
+  // the same data as in PostgreSQL, flag is a number
+  await client.query('CREATE TABLE digits (d int); INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)');
+  await client.query(
+    `CREATE TABLE bench AS SELECT x AS id, concat('name ', x) AS name, md5(x) AS hash, x * 1.25 AS price,
+       cast(x * 1000 AS signed) AS big, x % 3 = 0 AS flag, timestamp('2024-01-01') + INTERVAL x MINUTE AS created,
+       CASE WHEN x % 5 = 0 THEN NULL ELSE x / 7.0e0 END AS ratio
+     FROM (SELECT 1 + a.d + b.d * 10 + c.d * 100 + d.d * 1000 + e.d * 10000 + f.d * 100000 AS x
+       FROM digits a, digits b, digits c, digits d, digits e, digits f) numbers WHERE x <= ${SESSION_ROWS}`
+  );
+  for (let i = 1; i <= 200; i++) {
+    await client.query(
+      `CREATE TABLE t_${i} (id int AUTO_INCREMENT PRIMARY KEY, a int, b varchar(20), c timestamp NULL, d numeric(10,2))`
+    );
+  }
+  return async () => {
+    await client.query(`DROP DATABASE ${database}`);
+    await client.end();
+  };
+}
 
 const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
 
@@ -32,7 +78,7 @@ async function measure(callback) {
 
 async function runDatabase(implementation) {
   const started = performance.now();
-  const process = new TestProcess(implementation, 'databaseConnectionProcess');
+  const process = new TestProcess(implementation, 'databaseConnectionProcess', connection);
   const connected = process.connectDatabase(database);
   await process.request({ msgtype: 'queryData', sql: 'SELECT 1' });
   const firstQuery = performance.now() - started;
@@ -55,7 +101,7 @@ async function runDatabase(implementation) {
 async function runSession(implementation) {
   let session;
   const start = await measure(async () => {
-    session = new TestProcess(implementation, 'sessionProcess');
+    session = new TestProcess(implementation, 'sessionProcess', connection);
     session.connectSession(database);
     await session.execute({ msgtype: 'executeQuery', sql: 'SELECT 1' });
   });
@@ -82,21 +128,8 @@ async function runSession(implementation) {
 }
 
 async function main() {
-  psql('postgres', ['-c', `CREATE DATABASE ${database}`]);
+  const dropDatabase = await (mysqlServer ? createMysqlDatabase() : createPostgresDatabase());
   try {
-    psql(database, [
-      '-c',
-      `CREATE TABLE bench AS SELECT x AS id, 'name ' || x AS name, md5(x::text) AS hash, x * 1.25 AS price,
-         x::bigint * 1000 AS big, x % 3 = 0 AS flag, timestamp '2024-01-01' + x * interval '1 minute' AS created,
-         CASE WHEN x % 5 = 0 THEN NULL ELSE x / 7.0::float8 END AS ratio
-       FROM generate_series(1, ${SESSION_ROWS}) x`,
-      '-c',
-      `DO $$ BEGIN FOR i IN 1..200 LOOP
-         EXECUTE format('CREATE TABLE t_%s (id serial PRIMARY KEY, a int, b varchar(20), c timestamp, d numeric(10,2))', i);
-       END LOOP; END $$`,
-      '-c',
-      'VACUUM ANALYZE bench',
-    ]);
     const results = { js: [], rust: [] };
     for (let run = 0; run < RUNS; run++) {
       // implementations are alternated, so they are influenced by the state of the machine in the same way
@@ -121,7 +154,7 @@ async function main() {
     }
     console.table(table);
   } finally {
-    psql('postgres', ['-c', `DROP DATABASE ${database} WITH (FORCE)`]);
+    await dropDatabase();
   }
 }
 

@@ -1,13 +1,15 @@
-//! TLS setup with the semantics of `extractConnectionSslParams` + node-postgres.
+//! TLS setup with the semantics of `extractConnectionSslParams` + Node drivers.
 
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore,
+    SignatureScheme,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -15,22 +17,43 @@ pub struct TlsOptions {
     /// Contents of a PEM file. Without it, Mozilla roots are used, like in Node.
     pub ca_pem: Option<Vec<u8>>,
     pub reject_unauthorized: bool,
+    /// mysql2 checks only the issuer of the certificate, not the host name
+    pub verify_identity: bool,
 }
 
-/// Used only when the connection explicitly has `rejectUnauthorized: false`.
+/// Verifies less than rustls does by default, because the connection was configured in this way.
 #[derive(Debug)]
-struct AcceptAnyCertificate(Arc<CryptoProvider>);
+struct RelaxedVerifier {
+    provider: Arc<CryptoProvider>,
+    /// None when any certificate is accepted (`rejectUnauthorized: false`), otherwise only the host name is ignored.
+    chain_verifier: Option<Arc<WebPkiServerVerifier>>,
+}
 
-impl ServerCertVerifier for AcceptAnyCertificate {
+impl ServerCertVerifier for RelaxedVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
+        let Some(verifier) = &self.chain_verifier else {
+            return Ok(ServerCertVerified::assertion());
+        };
+        match verifier.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            // the name is checked after the chain
+            Err(rustls::Error::InvalidCertificate(
+                CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+            )) => Ok(ServerCertVerified::assertion()),
+            other => other,
+        }
     }
 
     fn verify_tls12_signature(
@@ -43,7 +66,7 @@ impl ServerCertVerifier for AcceptAnyCertificate {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
@@ -57,12 +80,14 @@ impl ServerCertVerifier for AcceptAnyCertificate {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -74,7 +99,8 @@ pub fn create_tls_connection(host: &str, options: &TlsOptions) -> Result<ClientC
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?;
 
-    let config = if options.reject_unauthorized {
+    let mut chain_verifier = None;
+    if options.reject_unauthorized {
         let mut roots = RootCertStore::empty();
         match &options.ca_pem {
             Some(pem) => {
@@ -85,13 +111,22 @@ pub fn create_tls_connection(host: &str, options: &TlsOptions) -> Result<ClientC
             }
             None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
-        builder.with_root_certificates(roots).with_no_client_auth()
-    } else {
-        builder
+        let verifier =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .map_err(|e| e.to_string())?;
+        chain_verifier = Some(verifier);
+    }
+    let config = match chain_verifier {
+        Some(verifier) if options.verify_identity => builder.with_webpki_verifier(verifier),
+        chain_verifier => builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate(provider)))
-            .with_no_client_auth()
-    };
+            .with_custom_certificate_verifier(Arc::new(RelaxedVerifier {
+                provider,
+                chain_verifier,
+            })),
+    }
+    .with_no_client_auth();
 
     let server_name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
     ClientConnection::new(Arc::new(config), server_name).map_err(|e| e.to_string())

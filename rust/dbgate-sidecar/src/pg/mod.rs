@@ -1,4 +1,5 @@
-pub mod client;
-pub mod rows;
-pub mod tls;
-pub mod values;
+mod analyser;
+mod client;
+pub mod driver;
+mod rows;
+mod values;

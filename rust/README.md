@@ -1,7 +1,7 @@
 # Rust sidecar (prototype)
 
-Experimental replacement of the Node processes holding PostgreSQL connections (`databaseConnectionProcess` and
-`sessionProcess` in `packages/api/src/proc`). The API server, frontend and all other database engines are unchanged.
+Experimental replacement of the Node processes holding PostgreSQL, MySQL and MariaDB connections
+(`databaseConnectionProcess` and `sessionProcess` in `packages/api/src/proc`). The API server, frontend and all other database engines are unchanged.
 
 ## Usage
 
@@ -22,6 +22,9 @@ controllers don't know the difference. Messages are the same as for the Node pro
 stdin/stdout. The Node part resolves everything not related to the open connection: decryption of passwords, SSH tunnels,
 splitting of scripts, creating SQL from edited data and finding source tables of result columns.
 
+Each database has its own module (`src/pg`, `src/mysql`) implementing the `Driver` trait from `src/db.rs`. Catalog queries
+are included from the JS plugins during the build, so there is only one copy of them.
+
 Node processes are still used:
 
 - for connections with a database URL, AWS IAM, client certificates, `PGSSLMODE`, DbGate Cloud, and for sessions in Premium
@@ -30,6 +33,18 @@ Node processes are still used:
 - as a helper with its own connection, started on the first message which is not implemented in Rust (SQL
   generator, deploy, chat...). The connection then needs more memory than without the sidecar.
 - for server connections (list of databases, server summary), import and export
+
+## Known differences
+
+These are errors of the Node processes, which are not repeated:
+
+- MySQL: wrong password is reported as an error of the connection, the Node process exits without a message
+- MySQL: `CALL` of a procedure returning a result works outside of the SQL editor, the Node process crashes
+- MySQL: `sha256_password` user with an empty password can connect
+- error in `COMMIT` is reported when saving data
+
+Results of MySQL in character sets which cannot be decoded (eg. `dec8`, `macroman`) close the connection with an error.
+This can happen only after `SET NAMES`, results are sent in `utf8mb4` by default.
 
 ## Tests
 
@@ -41,6 +56,9 @@ cargo test
 PGHOST=localhost PGPORT=5432 PGUSER=postgres PGPASSWORD=... node --test --test-force-exit test/*.test.js
 ```
 
+MySQL and MariaDB are tested when `MYSQL_HOST` or `MARIADB_HOST` is set, together with `MYSQL_PORT`, `MYSQL_USER` and
+`MYSQL_PASSWORD` (or `MARIADB_*`). The user needs all privileges, and `local_infile` must be enabled on the server.
+
 SSL is tested when it is enabled on the server, `TEST_SSL_CA_FILE` is the CA of a server certificate issued for `localhost`.
 With `API_BUNDLE=<absolute path>/packages/api/dist/bundle.js`, the Node processes are started from the production build. This should be
-always set for `node test/benchmark.js`, development sources start much slower.
+always set for `node test/benchmark.js [postgres|mysql|mariadb]`, development sources start much slower.

@@ -5,9 +5,43 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
-const { psql, connection, childEnv, root } = require('./harness');
+const { psql, connection: postgresConnection, mysqlServers, childEnv, root } = require('./harness');
 
 const database = `sidecar_api_test_${process.pid}`;
+
+const postgres = {
+  name: 'postgres',
+  connection: postgresConnection,
+  schemaName: 'public',
+  sessionSql: 'SELECT generate_series(1, 1000) AS x',
+  async create() {
+    psql('postgres', ['-c', `CREATE DATABASE ${database}`]);
+    psql(database, ['-f', path.join(__dirname, 'schema.sql')]);
+  },
+  run: async sql => psql(database, ['-c', sql]),
+  drop: async () => psql('postgres', ['-c', `DROP DATABASE ${database} WITH (FORCE)`]),
+};
+
+function mysqlDatabase({ name, connection, connectClient }) {
+  let client;
+  return {
+    name,
+    connection,
+    sessionSql: `WITH RECURSIVE numbers AS (SELECT 1 AS x UNION ALL SELECT x + 1 FROM numbers WHERE x < 1000)
+      SELECT x FROM numbers`,
+    async create() {
+      client = await connectClient();
+      await client.query(`CREATE DATABASE ${database} CHARACTER SET utf8mb4; USE ${database}`);
+      await client.query(fs.readFileSync(path.join(__dirname, 'schema-mysql.sql'), 'utf-8'));
+      await client.query('ANALYZE TABLE departments, all_types, child, no_key, `Employees ``x```');
+    },
+    run: sql => client.query(sql),
+    async drop() {
+      await client.query(`DROP DATABASE ${database}`);
+      await client.end();
+    },
+  };
+}
 
 async function retry(callback, isReady, timeout = 20000) {
   const started = Date.now();
@@ -32,18 +66,19 @@ const childProcesses = pid =>
     })
     .map(x => fs.readFileSync(`/proc/${x}/cmdline`, 'utf-8').split('\0').join(' '));
 
-async function runScenario(port, useSidecar) {
+async function runScenario({ connection, schemaName, sessionSql }, port, useSidecar) {
+  const departments = { schemaName, pureName: 'departments' };
   const env = {
     ...childEnv,
     DEVMODE: '1',
     WORKSPACE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'dbgate-api-test-')),
     PORT: String(port),
-    CONNECTIONS: 'pg',
-    ENGINE_pg: connection.engine,
-    SERVER_pg: connection.server,
-    PORT_pg: connection.port,
-    USER_pg: connection.user,
-    PASSWORD_pg: connection.password,
+    CONNECTIONS: 'db',
+    ENGINE_db: connection.engine,
+    SERVER_db: connection.server,
+    PORT_db: connection.port,
+    USER_db: connection.user,
+    PASSWORD_db: connection.password,
   };
   if (!useSidecar) delete env.DBGATE_RUST_SIDECAR;
   const server = spawn(process.execPath, [path.join(root, 'packages/api/src/index.js'), '--listen-api'], {
@@ -66,23 +101,26 @@ async function runScenario(port, useSidecar) {
       x => x.accessToken
     );
     headers = { ...headers, Authorization: `Bearer ${accessToken}` };
-    const db = { conid: 'pg', database };
+    const db = { conid: 'db', database };
 
     const structure = await retry(
       () => call('database-connections/structure', db),
       x => x.tables?.length > 0
     );
+    // MariaDB returns indexes in random order
+    for (const { indexes } of structure.tables)
+      indexes.sort((a, b) => a.constraintName.localeCompare(b.constraintName));
     const query = await call('database-connections/query-data', { ...db, sql: 'SELECT * FROM all_types' });
     const select = {
       commandType: 'select',
-      from: { name: { schemaName: 'public', pureName: 'departments' } },
+      from: { name: departments },
       selectAll: true,
       orderBy: [{ exprType: 'column', columnName: 'id', direction: 'DESC' }],
     };
     const selected = await call('database-connections/sql-select', { ...db, select });
     const changeSet = {
       inserts: [],
-      updates: [{ schemaName: 'public', pureName: 'departments', condition: { id: 2 }, fields: { budget: 20 } }],
+      updates: [{ ...departments, condition: { id: 2 }, fields: { budget: 20 } }],
       deletes: [],
     };
     const saved = [
@@ -103,12 +141,12 @@ async function runScenario(port, useSidecar) {
     const processesAfterSave = connectionProcesses();
     const preview = await call('database-connections/sql-preview', {
       ...db,
-      objects: [{ schemaName: 'public', pureName: 'departments', objectTypeField: 'tables' }],
+      objects: [{ ...departments, objectTypeField: 'tables' }],
       options: { createTables: true },
     });
 
     const session = await call('sessions/create', db);
-    await call('sessions/execute-query', { sesid: session.sesid, sql: 'SELECT generate_series(1, 1000) AS x' });
+    await call('sessions/execute-query', { sesid: session.sesid, sql: sessionSql });
     // names of result files are sent by server events, tests looks for them directly
     const directory = path.join(env.WORKSPACE_DIR, 'jsl');
     const file = await retry(
@@ -129,25 +167,30 @@ async function runScenario(port, useSidecar) {
   }
 }
 
-test('API server gives the same results with the sidecar', async () => {
-  psql('postgres', ['-c', `CREATE DATABASE ${database}`]);
-  try {
-    psql(database, ['-f', path.join(__dirname, 'schema.sql')]);
-    const port = 20000 + (process.pid % 10000);
-    const js = await runScenario(port, false);
-    // both scenarios change the same row
-    psql(database, ['-c', "UPDATE departments SET name = 'Ops', budget = NULL WHERE id = 2"]);
-    const rust = await runScenario(port + 1, true);
-    assert.deepEqual(rust.results, js.results);
-    assert.equal(js.results.query.rows.length, 5);
-    assert.deepEqual(js.results.rows, [{ x: 501 }, { x: 502 }, { x: 503 }]);
-    assert.equal(js.results.saved[2].rows[0].name, 'Ops;2');
-    assert.equal(js.results.saved[2].rows[0].budget.$decimal ?? js.results.saved[2].rows[0].budget, '20.00');
-    assert.equal(rust.processesAfterSave.length, 1, 'JS process is not needed for saving');
-    const sidecars = rust.processes.filter(x => x.startsWith(process.env.DBGATE_RUST_SIDECAR));
-    assert.equal(sidecars.length, 2, `Processes: ${rust.processes.join('\n')}`);
-    assert.ok(js.processes.length >= 2 && js.processes.every(x => x.includes('--is-forked-api')));
-  } finally {
-    psql('postgres', ['-c', `DROP DATABASE ${database} WITH (FORCE)`]);
-  }
+[postgres, ...mysqlServers.map(mysqlDatabase)].forEach((server, index) => {
+  test(`API server gives the same results with the sidecar: ${server.name}`, async () => {
+    await server.create();
+    try {
+      const port = 20000 + ((process.pid * 10) % 10000) + index * 2;
+      const js = await runScenario(server, port, false);
+      // both scenarios change the same row
+      await server.run("UPDATE departments SET name = 'Ops', budget = NULL WHERE id = 2");
+      const rust = await runScenario(server, port + 1, true);
+      assert.deepEqual(rust.results, js.results);
+      assert.ok(js.results.query.rows.length >= 4);
+      assert.deepEqual(
+        js.results.rows.map(x => Number(x.x)),
+        [501, 502, 503]
+      );
+      const [saved] = js.results.saved[2].rows;
+      assert.equal(saved.name, 'Ops;2');
+      assert.equal(saved.budget.$decimal ?? saved.budget, '20.00');
+      assert.equal(rust.processesAfterSave.length, 1, 'JS process is not needed for saving');
+      const sidecars = rust.processes.filter(x => x.startsWith(process.env.DBGATE_RUST_SIDECAR));
+      assert.equal(sidecars.length, 2, `Processes: ${rust.processes.join('\n')}`);
+      assert.ok(js.processes.length >= 2 && js.processes.every(x => x.includes('--is-forked-api')));
+    } finally {
+      await server.drop();
+    }
+  });
 });

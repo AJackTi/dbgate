@@ -6,12 +6,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use crate::analyser::{split_composite_name, Analyser};
-use crate::connection::{ConnectFailure, Connection};
+use crate::db::{self, ConnectFailure, DbError, Driver, JsonResult};
 use crate::ipc;
-use crate::pg::client::{PgError, PgMessage};
-use crate::pg::rows::{query_text, JsonResult};
 use crate::sqltree::{is_truthy, select_to_sql};
+use crate::structure::split_composite_name;
 
 const ALIVE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -42,7 +40,7 @@ impl Status {
 }
 
 struct DatabaseProcess {
-    connection: Connection,
+    connection: Box<dyn Driver>,
     /// Database name, it can contain also a schema
     database: String,
     use_separate_schemas: bool,
@@ -68,7 +66,7 @@ pub fn run(messages: Receiver<Value>) {
         status.set_name("pending");
     }
     let connection_info = &connect_message["connection"];
-    let mut connection = match Connection::open(connection_info) {
+    let mut connection = match db::open(connection_info) {
         Ok(connection) => connection,
         Err(ConnectFailure::Unsupported(reason)) => {
             ipc::send(json!({ "msgtype": "sidecarUnsupported", "reason": reason }));
@@ -114,7 +112,7 @@ pub fn run(messages: Receiver<Value>) {
         match messages.recv_timeout(ALIVE_CHECK_INTERVAL) {
             Ok(message) => process.handle_message(&message),
             Err(RecvTimeoutError::Timeout) => {
-                let res = process.connection.client.check_alive();
+                let res = process.connection.check_alive();
                 exit_if_broken(&res);
             }
             Err(RecvTimeoutError::Disconnected) => return,
@@ -135,8 +133,8 @@ fn auto_refresh_interval(settings: &Value) -> Option<Duration> {
 }
 
 /// Parent process handles exit as a closed connection.
-fn exit_if_broken<T>(res: &Result<T, PgError>) {
-    if let Err(PgError::Connection(message)) = res {
+fn exit_if_broken<T>(res: &Result<T, DbError>) {
+    if let Err(DbError::Connection(message)) = res {
         ipc::log(
             "error",
             &format!("DBGM-00000 Database connection failed: {message}"),
@@ -159,17 +157,10 @@ impl DatabaseProcess {
         });
         let status = &mut self.status;
         let mut feedback = |feedback: Value| status.set(json!({ "feedback": feedback }));
-        let analyser = Analyser::new(
-            &mut self.connection.client,
-            &self.database,
-            &self.version,
-            &mut feedback,
-        );
-        let res = if is_full {
-            analyser.analyse_full().map(Some)
-        } else {
-            analyser.analyse_incremental(&self.structure)
-        };
+        let previous = if is_full { None } else { Some(&self.structure) };
+        let res = self
+            .connection
+            .analyse(&self.database, &self.version, previous, &mut feedback);
         exit_if_broken(&res);
 
         let new_structure = res.ok().flatten();
@@ -203,12 +194,15 @@ impl DatabaseProcess {
                 let sql = message["sql"].as_str().unwrap_or_default();
                 self.query(msgid, sql, message, false)
             }
-            "sqlSelect" => match select_to_sql(&message["select"]) {
+            "sqlSelect" => match select_to_sql(&message["select"], self.connection.dialect()) {
                 Ok(sql) => self.query(msgid, &sql, message, true),
-                Err(err) => Err(PgError::Db(PgMessage::from_text(&err))),
+                Err(err) => Err(DbError::from_text(&err)),
             },
             "loadFieldValues" => self.load_field_values(message),
-            "schemaList" => self.list_schemas(msgid),
+            "schemaList" => self
+                .connection
+                .list_schemas()
+                .map(|x| ipc::send_response(msgid, json!({ "result": x }))),
             "runScript" => {
                 let statements = message["sqlItems"]
                     .as_array()
@@ -229,9 +223,9 @@ impl DatabaseProcess {
                 }
                 res
             }
-            other => Err(PgError::Db(PgMessage::from_text(&format!(
+            other => Err(DbError::from_text(&format!(
                 "DBGM-00000 Message {other} is not supported by the Rust sidecar"
-            )))),
+            ))),
         };
         if let Err(err) = &res {
             ipc::send_response(msgid, json!({ "errorMessage": err.to_string() }));
@@ -245,7 +239,7 @@ impl DatabaseProcess {
         sql: &str,
         message: &Value,
         include_sql: bool,
-    ) -> Result<(), PgError> {
+    ) -> Result<(), DbError> {
         let timeout = message["commandTimeout"].as_i64().filter(|x| *x != 0);
         let JsonResult { rows, columns } = self.connection.query(sql, timeout)?;
         // parent adds source tables to columns, it needs SQL for expressions
@@ -260,9 +254,10 @@ impl DatabaseProcess {
         Ok(())
     }
 
-    fn load_field_values(&mut self, message: &Value) -> Result<(), PgError> {
-        let sql = select_to_sql(&field_values_select(message))
-            .map_err(|err| PgError::Db(PgMessage::from_text(&err)))?;
+    fn load_field_values(&mut self, message: &Value) -> Result<(), DbError> {
+        let select = field_values_select(message, self.connection.as_ref());
+        let sql = select_to_sql(&select, self.connection.dialect())
+            .map_err(|err| DbError::from_text(&err))?;
         let res = self.connection.query(&sql, None)?;
         let mut response = format!(
             "{{\"msgtype\":\"response\",\"msgid\":{},\"result\":",
@@ -274,52 +269,20 @@ impl DatabaseProcess {
         ipc::send_raw(response);
         Ok(())
     }
-
-    fn list_schemas(&mut self, msgid: &Value) -> Result<(), PgError> {
-        let client = &mut self.connection.client;
-        let schemas = query_text(
-            client,
-            "select oid as \"object_id\", nspname as \"schema_name\" from pg_catalog.pg_namespace",
-        )?;
-        let default_rows = query_text(client, "SELECT current_schema")?;
-        let default_schema = default_rows
-            .iter()
-            .next()
-            .and_then(|x| x.text("current_schema"));
-        let result: Vec<Value> = schemas
-            .iter()
-            .map(|x| {
-                json!({
-                    "schemaName": x.value("schema_name"),
-                    "objectId": x.value("object_id"),
-                    "isDefault": x.text("schema_name") == default_schema,
-                })
-            })
-            .collect();
-        ipc::send_response(msgid, json!({ "result": result }));
-        Ok(())
-    }
 }
 
-/// Port of driverBase.loadFieldValues and of createColumnViewExpression.
-fn field_values_select(message: &Value) -> Value {
+/// Port of driverBase.loadFieldValues
+fn field_values_select(message: &Value, driver: &dyn Driver) -> Value {
     let name = json!({ "schemaName": message["schemaName"], "pureName": message["pureName"] });
     let column_name = &message["field"];
-    let data_type = message["dataType"]
-        .as_str()
-        .unwrap_or_default()
-        .to_lowercase();
     let source_column =
         json!({ "exprType": "column", "columnName": column_name, "source": { "name": name } });
-    let expression = match data_type.as_str() {
-        "geography" | "geometry" => {
-            json!({ "exprType": "call", "func": "ST_AsText", "alias": "value", "args": [source_column] })
-        }
-        "uuid" => {
-            json!({ "exprType": "unaryRaw", "expr": source_column, "afterSql": "::text", "alias": "value" })
-        }
-        _ => json!({ "exprType": "column", "columnName": column_name, "alias": "value" }),
-    };
+    let expression = message["dataType"]
+        .as_str()
+        .and_then(|x| driver.view_expression(x, &source_column))
+        .unwrap_or_else(
+            || json!({ "exprType": "column", "columnName": column_name, "alias": "value" }),
+        );
     let mut select = json!({
         "commandType": "select",
         "distinct": true,

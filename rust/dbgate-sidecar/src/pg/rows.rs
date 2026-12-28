@@ -1,36 +1,16 @@
 //! Collectors of query results.
 
-use std::collections::HashSet;
-
 use fallible_iterator::FallibleIterator;
 use postgres_protocol::message::backend::DataRowBody;
 use serde_json::{json, Map, Value};
 
-use super::client::{Client, Field, PgError, QueryHandler};
-use super::values::{write_json_string, write_value};
+use super::client::{Client, Field, QueryHandler};
+use super::values::write_value;
+use crate::db::{DbError, JsonResult};
+use crate::rows::{json_keys, make_unique_names};
 
 /// Types which get `dataTypeName`, their OIDs differ between databases (geography is an extension type).
 pub type TypeNames = std::collections::HashMap<u32, String>;
-
-/// Port of makeUniqueColumnNames (without pureName, which is not filled by the postgres driver).
-fn make_unique_names(fields: &[Field]) -> Vec<String> {
-    let mut used = HashSet::new();
-    fields
-        .iter()
-        .map(|field| {
-            let mut name = field.name.clone();
-            if used.contains(&name) {
-                let mut suffix = 2;
-                while used.contains(&format!("{}{suffix}", field.name)) {
-                    suffix += 1;
-                }
-                name = format!("{}{suffix}", field.name);
-            }
-            used.insert(name.clone());
-            name
-        })
-        .collect()
-}
 
 /// Writes rows as JSON objects, keys are serialized only once.
 pub struct RowWriter {
@@ -41,7 +21,9 @@ pub struct RowWriter {
 
 impl RowWriter {
     pub fn new(fields: &[Field], type_names: &TypeNames) -> RowWriter {
-        let names = make_unique_names(fields);
+        // tables are not known in the postgres driver
+        let names: Vec<(&str, &str)> = fields.iter().map(|x| (x.name.as_str(), "")).collect();
+        let names = make_unique_names(&names);
         let columns = fields
             .iter()
             .zip(&names)
@@ -57,19 +39,9 @@ impl RowWriter {
                 Value::Object(column)
             })
             .collect();
-        let keys = names
-            .iter()
-            .enumerate()
-            .map(|(index, name)| {
-                let mut key = if index > 0 { b",".to_vec() } else { vec![] };
-                write_json_string(&mut key, name);
-                key.push(b':');
-                key
-            })
-            .collect();
         RowWriter {
             columns: Value::Array(columns),
-            keys,
+            keys: json_keys(&names),
             type_oids: fields.iter().map(|x| x.type_oid).collect(),
         }
     }
@@ -92,12 +64,6 @@ impl RowWriter {
         }
         out.push(b'}');
     }
-}
-
-/// Result of a query as JSON text. Rows can be big, they are never parsed in this process.
-pub struct JsonResult {
-    pub rows: Vec<u8>,
-    pub columns: Value,
 }
 
 struct JsonCollector<'a> {
@@ -128,7 +94,7 @@ pub fn query_json(
     client: &mut Client,
     sql: &str,
     type_names: &TypeNames,
-) -> Result<JsonResult, PgError> {
+) -> Result<JsonResult, DbError> {
     let mut collector = JsonCollector {
         type_names,
         writer: None,
@@ -220,7 +186,7 @@ impl TextRows {
     }
 }
 
-pub fn query_text(client: &mut Client, sql: &str) -> Result<TextRows, PgError> {
+pub fn query_text(client: &mut Client, sql: &str) -> Result<TextRows, DbError> {
     let mut res = TextRows::default();
     client.simple_query(sql, &mut res)?;
     Ok(res)

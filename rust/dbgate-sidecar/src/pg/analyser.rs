@@ -1,57 +1,24 @@
-//! Port of the postgres Analyser and of the used parts of DatabaseAnalyser from dbgate-tools.
+//! Port of Analyser from dbgate-plugin-postgres.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use super::client::Client;
+use super::driver::ENGINE;
+use super::rows::{query_text, TextRow, TextRows};
+use crate::db::{DbError, Feedback};
 use crate::ipc;
-use crate::pg::client::{Client, PgError};
-use crate::pg::rows::{query_text, TextRow, TextRows};
-use crate::sqltree::{is_truthy, quote_identifier, quote_string};
+use crate::sqltree::Dialect::Postgres;
+use crate::structure::{
+    add_engine_field, find_modifications, merge_result, object, requested_ids,
+    split_composite_name, Modification,
+};
 
-pub const ENGINE: &str = "postgres@dbgate-plugin-postgres";
-
-const STRUCTURE_FIELDS: [&str; 8] = [
-    "tables",
-    "collections",
-    "views",
-    "matviews",
-    "functions",
-    "procedures",
-    "triggers",
-    "schedulerEvents",
-];
-
-/// Catalog queries are shared with the JS driver, so that both implementations cannot diverge.
 macro_rules! sql_template {
     ($name:literal) => {
-        extract_template(include_str!(concat!(
-            "../../../plugins/dbgate-plugin-postgres/src/backend/sql/",
-            $name,
-            ".js"
-        )))
+        &crate::structure::sql_template!("dbgate-plugin-postgres", $name)
     };
-}
-
-/// JS files with queries contain only `module.exports = ` and a template string without expressions.
-fn extract_template(source: &'static str) -> &'static str {
-    let start = source.find('`').map_or(0, |x| x + 1);
-    let end = source.rfind('`').unwrap_or(source.len());
-    &source[start..end]
-}
-
-/// Database name can contain a schema, when separate schemas are used: `database::schema`.
-pub fn split_composite_name(name: &str) -> (&str, Option<&str>) {
-    match name.split_once("::") {
-        Some((database, schema)) => (database, Some(schema)),
-        None => (name, None),
-    }
-}
-
-struct Modification {
-    field: &'static str,
-    action: &'static str,
-    object_id: String,
 }
 
 pub struct Analyser<'a> {
@@ -59,7 +26,7 @@ pub struct Analyser<'a> {
     database: &'a str,
     is_fips: bool,
     modifications: Option<Vec<Modification>>,
-    feedback: &'a mut dyn FnMut(Value),
+    feedback: Feedback<'a>,
 }
 
 impl<'a> Analyser<'a> {
@@ -67,7 +34,7 @@ impl<'a> Analyser<'a> {
         client: &'a mut Client,
         database: &'a str,
         version: &Value,
-        feedback: &'a mut dyn FnMut(Value),
+        feedback: Feedback<'a>,
     ) -> Analyser<'a> {
         Analyser {
             client,
@@ -78,43 +45,38 @@ impl<'a> Analyser<'a> {
         }
     }
 
-    pub fn analyse_full(mut self) -> Result<Value, PgError> {
+    pub fn analyse_full(mut self) -> Result<Value, DbError> {
         let mut res = self.run_analysis()?;
-        add_engine_field(&mut res);
+        add_engine_field(&mut res, ENGINE);
         Ok(res)
     }
 
     /// Returns None if nothing was changed.
-    pub fn analyse_incremental(mut self, structure: &Value) -> Result<Option<Value>, PgError> {
+    pub fn analyse_incremental(mut self, structure: &Value) -> Result<Option<Value>, DbError> {
         let modifications = self.load_modifications(structure)?;
         if modifications.is_empty() {
             return Ok(None);
         }
         self.modifications = Some(modifications);
         let analysed = self.run_analysis()?;
-        let mut res = self.merge_result(structure, analysed);
-        add_engine_field(&mut res);
+        let modifications = self.modifications.as_deref().unwrap_or_default();
+        let mut res = merge_result(structure, modifications, analysed);
+        add_engine_field(&mut res, ENGINE);
         Ok(Some(res))
     }
 
     /// Returns None, when no object of given types should be loaded.
     fn create_query(&self, template: &str, type_fields: &[&str]) -> Option<String> {
-        let id_condition = match &self.modifications {
-            Some(modifications) if !type_fields.is_empty() => {
-                let ids: Vec<String> = modifications
-                    .iter()
-                    .filter(|x| type_fields.contains(&x.field) && x.action != "remove")
-                    .map(|x| quote_string(&x.object_id))
-                    .collect();
-                if ids.is_empty() {
-                    return None;
-                }
+        let id_condition = match requested_ids(self.modifications.as_deref(), type_fields) {
+            Some(ids) if ids.is_empty() => return None,
+            Some(ids) => {
+                let ids: Vec<String> = ids.iter().map(|x| Postgres.quote_string(x)).collect();
                 format!(" in ({})", ids.join(","))
             }
-            _ => " is not null".to_string(),
+            None => " is not null".to_string(),
         };
         let schema_condition = match split_composite_name(self.database).1 {
-            Some(schema) => format!("= {} ", quote_string(schema)),
+            Some(schema) => format!("= {} ", Postgres.quote_string(schema)),
             None => " not in ('pg_catalog', 'pg_toast', 'information_schema') ".to_string(),
         };
         Some(
@@ -130,12 +92,12 @@ impl<'a> Analyser<'a> {
     }
 
     /// Failure of a single query doesn't stop analysis, as in the JS implementation.
-    fn load(&mut self, template: &str, type_fields: &[&str]) -> Result<TextRows, PgError> {
+    fn load(&mut self, template: &str, type_fields: &[&str]) -> Result<TextRows, DbError> {
         let Some(sql) = self.create_query(template, type_fields) else {
             return Ok(TextRows::default());
         };
         match query_text(self.client, &sql) {
-            Err(PgError::Db(err)) => {
+            Err(DbError::Db(err)) => {
                 ipc::log(
                     "error",
                     &format!("DBGM-00000 Error running analyser query: {}", err.message()),
@@ -146,7 +108,7 @@ impl<'a> Analyser<'a> {
         }
     }
 
-    fn load_modifications(&mut self, structure: &Value) -> Result<Vec<Modification>, PgError> {
+    fn load_modifications(&mut self, structure: &Value) -> Result<Vec<Modification>, DbError> {
         let mut res = vec![];
         let tables = self.load(sql_template!("tableModifications"), &[])?;
         let views = self.load(sql_template!("viewModifications"), &[])?;
@@ -154,36 +116,10 @@ impl<'a> Analyser<'a> {
         let routines = self.load(sql_template!("routineModifications"), &[])?;
 
         let mut compare = |field: &'static str, items: Vec<(TextRow, Option<String>)>| {
-            let originals: HashMap<&str, &Value> = objects(structure, field)
-                .iter()
-                .filter_map(|x| Some((x["objectId"].as_str()?, x)))
-                .collect();
-            let mut existing_ids = HashSet::new();
-            for (row, hash) in items {
-                let object_id = object_id(field, row);
-                let original = originals.get(object_id.as_str());
-                existing_ids.insert(object_id.clone());
-                let is_same_hash = hash.as_deref().is_some_and(|x| {
-                    !x.is_empty() && original.is_some_and(|y| y["contentHash"] == x)
-                });
-                if !is_same_hash {
-                    res.push(Modification {
-                        field,
-                        action: if original.is_some() { "change" } else { "add" },
-                        object_id,
-                    });
-                }
-            }
-            res.extend(
-                originals
-                    .keys()
-                    .filter(|x| !existing_ids.contains(**x))
-                    .map(|x| Modification {
-                        field,
-                        action: "remove",
-                        object_id: x.to_string(),
-                    }),
-            );
+            let items = items
+                .into_iter()
+                .map(|(x, hash)| (object_id(field, x), hash));
+            find_modifications(&mut res, structure, field, items);
         };
 
         let table_hash = |x: TextRow| {
@@ -207,53 +143,7 @@ impl<'a> Analyser<'a> {
         Ok(res)
     }
 
-    fn merge_result(&self, structure: &Value, mut analysed: Value) -> Value {
-        let mut res = Map::new();
-        for field in STRUCTURE_FIELDS {
-            let new_items = match analysed[field].take() {
-                Value::Array(items) => items,
-                _ => vec![],
-            };
-            let modifications = self.modifications.as_deref().unwrap_or_default();
-            let replaced: HashSet<&str> = modifications
-                .iter()
-                .filter(|x| x.field == field && x.action == "remove")
-                .map(|x| x.object_id.as_str())
-                .chain(new_items.iter().filter_map(|x| x["objectId"].as_str()))
-                .collect();
-            let originals: HashMap<&str, &Value> = objects(structure, field)
-                .iter()
-                .filter_map(|x| Some((x["objectId"].as_str()?, x)))
-                .collect();
-            let kept = objects(structure, field)
-                .iter()
-                .filter(|x| {
-                    !x["objectId"]
-                        .as_str()
-                        .is_some_and(|id| replaced.contains(id))
-                })
-                .cloned();
-
-            let mut items: Vec<Value> = kept.chain(new_items.iter().cloned()).collect();
-            items.sort_by(|a, b| a["pureName"].as_str().cmp(&b["pureName"].as_str()));
-
-            // merge missing data from the old structure
-            for item in &mut items {
-                let original = item["objectId"].as_str().and_then(|id| originals.get(id));
-                if let (Some(Value::Object(original)), Value::Object(item)) = (original, item) {
-                    for (key, value) in original {
-                        if !item.get(key).is_some_and(is_truthy) {
-                            item.insert(key.clone(), value.clone());
-                        }
-                    }
-                }
-            }
-            res.insert(field.to_string(), Value::Array(items));
-        }
-        Value::Object(res)
-    }
-
-    fn run_analysis(&mut self) -> Result<Value, PgError> {
+    fn run_analysis(&mut self) -> Result<Value, DbError> {
         (self.feedback)(json!({ "analysingMessage": "DBGM-00241 Loading database structure" }));
 
         let tables = self.load(sql_template!("tableList"), &["tables"])?;
@@ -403,8 +293,8 @@ impl<'a> Analyser<'a> {
         let view_items = views.iter().map(|view| {
             let create_sql = format!(
                 "CREATE VIEW {}.{}\nAS\n{}",
-                quote_identifier(view.js_text("schema_name")),
-                quote_identifier(view.js_text("pure_name")),
+                Postgres.quote_identifier(view.js_text("schema_name")),
+                Postgres.quote_identifier(view.js_text("pure_name")),
                 view.js_text("create_sql")
             );
             view_item(view, "views", create_sql, &columns_by_table)
@@ -484,37 +374,12 @@ fn rows_of<'a, 'b>(groups: &'b RowGroups<'a>, key: (&'b str, &'b str)) -> &'b [T
     groups.get(&key).map_or(&[], Vec::as_slice)
 }
 
-fn objects<'a>(structure: &'a Value, field: &str) -> &'a [Value] {
-    structure[field].as_array().map_or(&[], Vec::as_slice)
-}
-
 fn object_id(field: &str, row: TextRow) -> String {
     format!(
         "{field}:{}.{}",
         row.js_text("schema_name"),
         row.js_text("pure_name")
     )
-}
-
-/// Creates JSON object, None is the same as undefined in JS.
-fn object<const N: usize>(items: [(&str, Option<Value>); N]) -> Value {
-    Value::Object(
-        items
-            .into_iter()
-            .filter_map(|(key, value)| Some((key.to_string(), value?)))
-            .collect(),
-    )
-}
-
-fn add_engine_field(structure: &mut Value) {
-    for field in STRUCTURE_FIELDS {
-        if let Some(Value::Array(items)) = structure.get_mut(field) {
-            for item in items {
-                item["engine"] = json!(ENGINE);
-            }
-        }
-    }
-    structure["engine"] = json!(ENGINE);
 }
 
 fn normalize_type_name(data_type: &str) -> &str {

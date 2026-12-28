@@ -1,20 +1,40 @@
-//! Port of dbgate-sqltree `dumpSqlSelect` for the PostgreSQL dialect.
+//! Port of dbgate-sqltree `dumpSqlSelect` for dialects of supported databases.
 //!
-//! Output has to be exactly the same as from the JS implementation, see rust/test/sqltree-parity.js.
+//! Output has to be exactly the same as from the JS implementation, see rust/test/sqltree.test.js.
 
 use base64::Engine;
 use serde_json::Value;
 
-pub fn quote_identifier(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+#[derive(Clone, Copy, PartialEq)]
+pub enum Dialect {
+    Postgres,
+    Mysql,
 }
 
-pub fn quote_string(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+impl Dialect {
+    pub fn quote_identifier(self, name: &str) -> String {
+        match self {
+            Dialect::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
+            Dialect::Mysql => format!("`{}`", name.replace('`', "``")),
+        }
+    }
+
+    pub fn quote_string(self, value: &str) -> String {
+        match self {
+            Dialect::Postgres => format!("'{}'", value.replace('\'', "''")),
+            Dialect::Mysql => {
+                format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+            }
+        }
+    }
 }
 
-pub fn select_to_sql(select: &Value) -> Result<String, String> {
-    let mut dumper = Dumper::default();
+pub fn select_to_sql(select: &Value, dialect: Dialect) -> Result<String, String> {
+    let mut dumper = Dumper {
+        s: String::new(),
+        indent: 0,
+        dialect,
+    };
     dumper.select(select)?;
     Ok(dumper.s)
 }
@@ -31,7 +51,7 @@ pub fn is_truthy(value: &Value) -> bool {
 }
 
 /// JS value.toString()
-fn js_to_string(value: &Value) -> String {
+pub fn js_to_string(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::String(x) => x.clone(),
@@ -46,10 +66,31 @@ fn as_items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-#[derive(Default)]
+/// `2024-01-02T03:04:05+02:00` => `2024-01-02T03:04:05`
+fn strip_time_zone(value: &str) -> &str {
+    if let Some(value) = value.strip_suffix('Z') {
+        return value;
+    }
+    let bytes = value.as_bytes();
+    for (length, digits) in [(6, &[1, 2, 4, 5][..]), (5, &[1, 2, 3, 4][..])] {
+        let Some(start) = bytes.len().checked_sub(length) else {
+            continue;
+        };
+        let zone = &bytes[start..];
+        if matches!(zone[0], b'+' | b'-')
+            && digits.iter().all(|x| zone[*x].is_ascii_digit())
+            && (length == 5 || zone[3] == b':')
+        {
+            return &value[..start];
+        }
+    }
+    value
+}
+
 struct Dumper {
     s: String,
     indent: usize,
+    dialect: Dialect,
 }
 
 type DumpResult = Result<(), String>;
@@ -65,7 +106,7 @@ impl Dumper {
     }
 
     fn put_identifier(&mut self, name: &Value) {
-        let quoted = quote_identifier(&js_to_string(name));
+        let quoted = self.dialect.quote_identifier(&js_to_string(name));
         self.put(&quoted);
     }
 
@@ -79,17 +120,43 @@ impl Dumper {
 
     fn put_bytes(&mut self, bytes: &[u8]) {
         let hex: String = bytes.iter().map(|x| format!("{x:02X}")).collect();
-        self.put(&format!("e'\\\\x{hex}'"));
+        self.put(&match self.dialect {
+            Dialect::Postgres => format!("e'\\\\x{hex}'"),
+            Dialect::Mysql => format!("unhex('{hex}')"),
+        });
+    }
+
+    fn put_string(&mut self, value: &str) {
+        let quoted = self.dialect.quote_string(value);
+        self.put(&quoted);
+    }
+
+    /// Port of putValue(value, dataType)
+    fn put_typed_value(&mut self, value: &Value, data_type: &Value) -> DumpResult {
+        let is_date = data_type
+            .as_str()
+            .is_some_and(|x| x.to_lowercase().contains("date"));
+        match value {
+            Value::String(x) if is_date && self.dialect == Dialect::Mysql => {
+                self.put_string(strip_time_zone(x));
+                Ok(())
+            }
+            _ => self.put_value(value),
+        }
     }
 
     fn put_value(&mut self, value: &Value) -> DumpResult {
         match value {
             Value::Null => self.put("NULL"),
-            Value::Bool(true) => self.put("true"),
-            Value::Bool(false) => self.put("false"),
-            Value::String(x) => self.put(&quote_string(x)),
+            Value::Bool(x) => self.put(match (self.dialect, x) {
+                (Dialect::Postgres, true) => "true",
+                (Dialect::Postgres, false) => "false",
+                (Dialect::Mysql, true) => "1",
+                (Dialect::Mysql, false) => "0",
+            }),
+            Value::String(x) => self.put_string(x),
             Value::Number(_) => self.put(&js_to_string(value)),
-            Value::Array(_) => self.put(&quote_string(&value.to_string())),
+            Value::Array(_) => self.put_string(&value.to_string()),
             Value::Object(_) => {
                 if value["type"] == "Buffer" && value["data"].is_array() {
                     let bytes: Vec<u8> = as_items(&value["data"])
@@ -108,7 +175,7 @@ impl Dumper {
                 } else if is_truthy(&value["$decimal"]) {
                     self.put(&js_to_string(&value["$decimal"]));
                 } else {
-                    self.put(&quote_string(&value.to_string()));
+                    self.put_string(&value.to_string());
                 }
             }
         }
@@ -160,7 +227,7 @@ impl Dumper {
             self.indent -= 1;
         }
         self.put("FROM ");
-        self.from_clause(&cmd["from"])?;
+        self.source_clause(&cmd["from"])?;
         if is_truthy(&cmd["where"]) {
             self.new_line();
             self.put("WHERE ");
@@ -206,7 +273,7 @@ impl Dumper {
         Ok(())
     }
 
-    fn from_clause(&mut self, from: &Value) -> DumpResult {
+    fn source_clause(&mut self, from: &Value) -> DumpResult {
         self.source_definition(from)?;
         self.put(" ");
         for relation in as_items(&from["relations"]) {
@@ -265,7 +332,7 @@ impl Dumper {
                 self.put_identifier(&expr["columnName"]);
             }
             "placeholder" => self.put("{PLACEHOLDER}"),
-            "value" => self.put_value(&expr["value"])?,
+            "value" => self.put_typed_value(&expr["value"], &expr["dataType"])?,
             "raw" => self.put(&js_to_string(&expr["sql"])),
             "unaryRaw" => {
                 self.put(&js_to_string(&expr["beforeSql"]));
@@ -309,6 +376,9 @@ impl Dumper {
 
     fn transform(&mut self, transform: &Value, expr: &Value) -> DumpResult {
         let transform = transform.as_str().unwrap_or_default();
+        if self.dialect == Dialect::Mysql {
+            return self.transform_mysql(transform, expr);
+        }
         let (before, after) = match transform {
             "GROUP:YEAR" | "YEAR" => ("EXTRACT(YEAR FROM ".to_string(), ")"),
             "MONTH" => ("EXTRACT(MONTH FROM ".to_string(), ")"),
@@ -326,6 +396,31 @@ impl Dumper {
             _ => (String::new(), ""),
         };
         self.put(&before);
+        self.expression(expr)?;
+        self.put(after);
+        Ok(())
+    }
+
+    fn transform_mysql(&mut self, transform: &str, expr: &Value) -> DumpResult {
+        let (before, after) = match transform {
+            "GROUP:YEAR" | "YEAR" => ("YEAR(", ")"),
+            "MONTH" => ("MONTH(", ")"),
+            "DAY" => ("DAY(", ")"),
+            "GROUP:MONTH" => ("DATE_FORMAT(", ", '%Y-%m')"),
+            "GROUP:DAY" => ("DATE_FORMAT(", ", '%Y-%m-%d')"),
+            "TRUNC:YEAR" => ("DATE_FORMAT(", ", '%Y-01-01 00:00:00')"),
+            "TRUNC:MONTH" => ("DATE_FORMAT(", ", '%Y-%m-01 00:00:00')"),
+            "TRUNC:DAY" => ("DATE_FORMAT(", ", '%Y-%m-%d 00:00:00')"),
+            "TRUNC:HOUR" => ("DATE_FORMAT(", ", '%Y-%m-%d %H:00:00')"),
+            "TRUNC:MINUTE" => ("DATE_FORMAT(", ", '%Y-%m-%d %H:%i:00')"),
+            "TRUNC:WEEK" => {
+                self.put("DATE_FORMAT(DATE_SUB(");
+                self.expression(expr)?;
+                (", INTERVAL WEEKDAY(", ") DAY), '%Y-%m-%d 00:00:00')")
+            }
+            _ => ("", ""),
+        };
+        self.put(before);
         self.expression(expr)?;
         self.put(after);
         Ok(())
@@ -368,7 +463,10 @@ impl Dumper {
             }
             "like" => {
                 self.expression(&condition["left"])?;
-                self.put(" ILIKE ");
+                self.put(match self.dialect {
+                    Dialect::Postgres => " ILIKE ",
+                    Dialect::Mysql => " LIKE ",
+                });
                 self.expression(&condition["right"])?;
             }
             "notLike" => {
@@ -417,5 +515,25 @@ impl Dumper {
             other => return Err(format!("Unsupported condition type: {other}")),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_time_zone;
+
+    #[test]
+    fn time_zones() {
+        assert_eq!(
+            strip_time_zone("2024-01-02T03:04:05Z"),
+            "2024-01-02T03:04:05"
+        );
+        assert_eq!(
+            strip_time_zone("2024-01-02 03:04+02:00"),
+            "2024-01-02 03:04"
+        );
+        assert_eq!(strip_time_zone("2024-01-02 03:04-0230"), "2024-01-02 03:04");
+        assert_eq!(strip_time_zone("2024-01-02"), "2024-01-02");
+        assert_eq!(strip_time_zone("é+1"), "é+1");
     }
 }

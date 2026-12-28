@@ -3,15 +3,10 @@
 //! The result has to be the same as what the JS driver produces: pg-types parsers, overrides in
 //! plugins/dbgate-plugin-postgres/src/backend/drivers.js and then JSON.stringify.
 
-use base64::Engine;
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
 use serde_json::{json, Map, Value};
 
-const MAX_SAFE_INTEGER: u64 = 9007199254740991;
-
-pub fn write_json_string(out: &mut Vec<u8>, text: &str) {
-    serde_json::to_writer(out, text).expect("writing to memory");
-}
+use crate::rows::{write_binary, write_json, write_json_string, write_raw_json, MAX_SAFE_INTEGER};
 
 pub fn write_value(out: &mut Vec<u8>, type_oid: u32, raw: &[u8]) {
     let lossy = String::from_utf8_lossy(raw);
@@ -27,12 +22,7 @@ pub fn write_value(out: &mut Vec<u8>, type_oid: u32, raw: &[u8]) {
             write_json_string(out, text);
             out.push(b'}');
         }
-        17 => {
-            out.extend_from_slice(b"{\"$binary\":{\"base64\":\"");
-            let encoded = base64::engine::general_purpose::STANDARD.encode(parse_bytea(text));
-            out.extend_from_slice(encoded.as_bytes());
-            out.extend_from_slice(b"\"}}");
-        }
+        17 => write_binary(out, &parse_bytea(text)),
         114 | 3802 => write_raw_json(out, raw),
         600 => write_json(out, &parse_point(text)),
         718 => write_json(out, &parse_circle(text)),
@@ -42,18 +32,6 @@ pub fn write_value(out: &mut Vec<u8>, type_oid: u32, raw: &[u8]) {
         | 2951 | 3807 | 3907 => write_array(out, type_oid, &parse_array(text)),
         _ => write_json_string(out, text),
     }
-}
-
-fn write_json(out: &mut Vec<u8>, value: &Value) {
-    serde_json::to_writer(out, value).expect("writing to memory");
-}
-
-/// Messages and JSONL files are line based. Line breaks in valid JSON are only insignificant whitespace.
-fn write_raw_json(out: &mut Vec<u8>, raw: &[u8]) {
-    out.extend(
-        raw.iter()
-            .map(|c| if matches!(c, b'\n' | b'\r') { b' ' } else { *c }),
-    );
 }
 
 fn write_bigint(out: &mut Vec<u8>, text: &str) {

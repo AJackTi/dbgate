@@ -4,11 +4,10 @@ const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { spawnSync } = require('child_process');
-const { TestProcess, psql, readJsl, packageRequire, apiRequire } = require('./harness');
+const { TestProcess, psql, readJsl, implementations, compare, normalizeSessionMessages } = require('./harness');
+const { sampleSelects } = require('./selects');
 
 const database = `sidecar_test_${process.pid}`;
-const implementations = ['js', 'rust'];
 
 before(() => {
   psql('postgres', ['-c', `CREATE DATABASE ${database}`]);
@@ -17,17 +16,6 @@ before(() => {
 after(() => {
   psql('postgres', ['-c', `DROP DATABASE ${database} WITH (FORCE)`]);
 });
-
-/** Runs the same scenario with both implementations and compares results */
-async function compare(scenario) {
-  const results = [];
-  for (const implementation of implementations) {
-    // results are always sent to the frontend as JSON
-    results.push(JSON.parse(JSON.stringify(await scenario(implementation))));
-  }
-  assert.deepEqual(results[1], results[0]);
-  return results[0];
-}
 
 const countStructure = structure => structure.tables.length + structure.views.length + structure.functions.length;
 
@@ -430,25 +418,6 @@ test('database refused by the sidecar is opened in JS', async () => {
   }
 });
 
-/**
- * Replaces values which differ in each run by content of result files.
- * Info messages are compared separately, JS delays recordset messages, so their mutual order is random.
- */
-function normalizeSessionMessages(messages) {
-  const normalized = messages
-    .filter(x => x.msgtype != 'stats')
-    .map(({ jslid, durationMs, ...message }) => {
-      if (message.info?.time) message.info = { ...message.info, time: 'time' };
-      if (message.info?.detail) message.info = { ...message.info, detail: { ...message.info.detail, length: 0 } };
-      if (message.msgtype != 'recordset') return message;
-      const content = readJsl(jslid);
-      // user tables are identified by name, temporary tables have different ID in each session
-      for (const column of content[0].columns ?? []) column.tableId = !!column.tableId;
-      return { ...message, content };
-    });
-  return [...normalized.filter(x => x.info), ...normalized.filter(x => !x.info)];
-}
-
 describe('session process', () => {
   const processes = {};
   before(async () => {
@@ -578,152 +547,4 @@ describe('session process', () => {
   });
 
   test('JS process is not used', () => assert.equal(processes.rust.jsForks, 0));
-});
-
-const column = (columnName, alias) => ({ exprType: 'column', columnName, source: { alias: alias ?? 'd' } });
-const value = x => ({ exprType: 'value', value: x });
-const from = { name: { schemaName: 'public', pureName: 'departments' }, alias: 'd' };
-const binary = (left, operator, right) => ({ conditionType: 'binary', left, operator, right });
-
-/** Valid for the test database */
-const sampleSelects = [
-  {
-    commandType: 'select',
-    from,
-    selectAll: true,
-    range: { offset: 0, limit: 2 },
-    orderBy: [{ ...column('id'), direction: 'desc' }],
-  },
-  {
-    commandType: 'select',
-    from: {
-      ...from,
-      relations: [
-        {
-          joinType: 'LEFT JOIN',
-          name: { pureName: 'Employees "x"' },
-          alias: 'e',
-          conditions: [
-            binary(column('id'), '=', column('dep_id', 'e')),
-            { conditionType: 'isNotNull', expr: column('id') },
-          ],
-        },
-      ],
-    },
-    columns: [
-      { ...column('name'), alias: 'my "alias"' },
-      { exprType: 'call', func: 'COUNT', args: [column('id', 'e')], argsPrefix: 'DISTINCT', alias: 'cnt' },
-    ],
-    where: {
-      conditionType: 'or',
-      conditions: [
-        { conditionType: 'like', left: column('name'), right: value("%e'%") },
-        { conditionType: 'not', condition: { conditionType: 'in', expr: column('id'), values: [1, 2.5, null] } },
-        { conditionType: 'between', expr: column('id'), left: value(1), right: value(5) },
-      ],
-    },
-    groupBy: [column('name')],
-    having: binary({ exprType: 'call', func: 'COUNT', args: [{ exprType: 'raw', sql: '*' }] }, '>', value(0)),
-    orderBy: [{ ...column('name'), direction: 'ASC' }],
-    topRecords: 10,
-  },
-  { commandType: 'select', from: { subQueryString: 'SELECT 1 AS a', alias: 'q' }, columns: [column('a', 'q')] },
-  { commandType: 'select', from: { name: { pureName: 'missing' } }, selectAll: true },
-];
-
-test('SQL generated from sqltree', () => {
-  const { dumpSqlSelect } = packageRequire('dbgate-sqltree');
-  const driver = apiRequire('utility/requireEngineDriver')('postgres@dbgate-plugin-postgres');
-  const id = column('id');
-  const expressions = [
-    { exprType: 'column', columnName: 'noSource' },
-    { exprType: 'column', columnName: 'x', source: { name: { schemaName: 's"', pureName: 't' } } },
-    { exprType: 'placeholder' },
-    ...[
-      null,
-      true,
-      false,
-      "a'b\\",
-      1,
-      1.5,
-      1e21,
-      1e-7,
-      -0.1,
-      { $bigint: '12345678901234567890' },
-      { $decimal: '1.10' },
-      { $binary: { base64: 'AP8Q' } },
-      { type: 'Buffer', data: [0, 255] },
-      { b: 1, a: ["x'", null, 1.5] },
-      [1, 2],
-      {},
-    ].map(value),
-    { exprType: 'value', value: 5, dataType: 'int' },
-    { exprType: 'raw', sql: "^x %s 'raw'" },
-    { exprType: 'unaryRaw', expr: id, beforeSql: '(', afterSql: ')::text' },
-    { exprType: 'unaryRaw', expr: id },
-    { exprType: 'methodCall', method: 'm', args: [id, value(1)], thisObject: id },
-    {
-      exprType: 'rowNumber',
-      orderBy: [
-        { ...id, direction: 'desc' },
-        { ...id, direction: 'ASC' },
-      ],
-    },
-    { exprType: 'select', select: { commandType: 'select', from, columns: [id], distinct: true } },
-    ...[
-      'YEAR',
-      'MONTH',
-      'DAY',
-      'GROUP:YEAR',
-      'GROUP:MONTH',
-      'GROUP:DAY',
-      'TRUNC:YEAR',
-      'TRUNC:MONTH',
-      'TRUNC:WEEK',
-      'TRUNC:DAY',
-      'TRUNC:HOUR',
-      'TRUNC:MINUTE',
-      'other',
-    ].map(transform => ({ exprType: 'transform', transform, expr: id })),
-  ];
-  const conditions = [
-    ...['isNull', 'isNotNull', 'isEmpty', 'isNotEmpty', 'expression'].map(conditionType => ({
-      conditionType,
-      expr: id,
-    })),
-    { conditionType: 'like', left: id, right: value('%x%') },
-    { conditionType: 'notLike', left: id, right: value('%x%') },
-    { conditionType: 'notIn', expr: id, values: ['a', 1] },
-    { conditionType: 'in', expr: id, values: [] },
-    { conditionType: 'and', conditions: [] },
-    { conditionType: 'exists', subQuery: { commandType: 'select', from, selectAll: true } },
-    { conditionType: 'notExists', subQuery: { commandType: 'select', from, selectAll: true, columns: [id] } },
-    { conditionType: 'rawTemplate', templateSql: "$$ ~ 'x' OR $$ = 1", expr: id },
-  ];
-  const selects = [
-    ...sampleSelects,
-    ...expressions.map(expr => ({ commandType: 'select', from, columns: [expr, { ...expr, alias: 'a' }] })),
-    ...conditions.map(where => ({ commandType: 'select', from, selectAll: true, where })),
-    {
-      commandType: 'select',
-      from: { subQuery: sampleSelects[1], alias: 'q' },
-      selectAll: true,
-      groupBy: [],
-      orderBy: [],
-    },
-  ];
-  const { stdout } = spawnSync(process.env.DBGATE_RUST_SIDECAR, ['dumpSqlSelect'], {
-    input: selects.map(x => JSON.stringify(x) + '\n').join(''),
-    encoding: 'utf-8',
-  });
-  const rustResults = stdout
-    .trimEnd()
-    .split('\n')
-    .map(x => JSON.parse(x));
-  assert.equal(rustResults.length, selects.length);
-  selects.forEach((select, index) => {
-    const dmp = driver.createDumper();
-    dumpSqlSelect(dmp, select);
-    assert.deepEqual(rustResults[index], { sql: dmp.s });
-  });
 });

@@ -1,14 +1,18 @@
 //! Replacement of forked Node processes, which hold database connections. Started by
 //! packages/api/src/utility/rustSidecar.js, see rust/README.md for the protocol.
 
-mod analyser;
-mod connection;
 mod database;
+mod db;
 mod ipc;
 mod jsl;
+mod mysql;
+mod net;
 mod pg;
+mod rows;
 mod session;
 mod sqltree;
+mod structure;
+mod tls;
 mod watchdog;
 
 use std::io::{self, BufRead};
@@ -34,7 +38,12 @@ fn main() {
         "databaseConnectionProcess" => Duration::from_secs(40),
         "sessionProcess" => Duration::from_secs(120),
         // used by tests, reads `select` commands from standard input
-        "dumpSqlSelect" => return dump_sql_selects(),
+        "dumpSqlSelect" => {
+            return dump_sql_selects(match std::env::args().nth(2).as_deref() {
+                Some("mysql") => sqltree::Dialect::Mysql,
+                _ => sqltree::Dialect::Postgres,
+            })
+        }
         "--version" => return println!("{}", env!("CARGO_PKG_VERSION")),
         other => {
             eprintln!("Unknown process: {other}");
@@ -88,11 +97,11 @@ fn main() {
     std::process::exit(0);
 }
 
-fn dump_sql_selects() {
+fn dump_sql_selects(dialect: sqltree::Dialect) {
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         let res = serde_json::from_str(&line)
             .map_err(|e| e.to_string())
-            .and_then(|select| sqltree::select_to_sql(&select));
+            .and_then(|select| sqltree::select_to_sql(&select, dialect));
         let output = match res {
             Ok(sql) => serde_json::json!({ "sql": sql }),
             Err(error) => serde_json::json!({ "error": error }),

@@ -2,6 +2,7 @@
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
+const assert = require('node:assert/strict');
 const crypto = require('crypto');
 const { fork, execFileSync } = require('child_process');
 
@@ -36,6 +37,31 @@ function psql(database, args) {
   const base = ['-h', connection.server, '-p', connection.port, '-U', connection.user, '-d', database];
   return execFileSync('psql', [...base, '-qAt', '-v', 'ON_ERROR_STOP=1', ...args], { env, encoding: 'utf-8' });
 }
+
+/** Servers which are configured by environment variables, eg. MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD */
+const mysqlServers = ['mysql', 'mariadb']
+  .map(name => {
+    const variable = suffix => process.env[`${name.toUpperCase()}_${suffix}`];
+    const connection = {
+      engine: `${name}@dbgate-plugin-mysql`,
+      server: variable('HOST'),
+      port: variable('PORT') || '3306',
+      user: variable('USER') || 'root',
+      password: variable('PASSWORD') || '',
+    };
+    const connectClient = () =>
+      packageRequire('mysql2/promise').createConnection({
+        host: connection.server,
+        port: Number(connection.port),
+        user: connection.user,
+        password: connection.password,
+        multipleStatements: true,
+        charset: 'utf8mb4',
+        dateStrings: true,
+      });
+    return { name, connection, connectClient };
+  })
+  .filter(x => x.connection.server);
 
 // API fails when it finds an unknown variable *_FILE, which are common in CI
 const childEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.endsWith('_FILE')));
@@ -139,4 +165,51 @@ const readJsl = jslid =>
     .filter(Boolean)
     .map(x => JSON.parse(x));
 
-module.exports = { TestProcess, psql, readJsl, connection, childEnv, root, packageRequire, apiRequire };
+const implementations = ['js', 'rust'];
+
+/** Runs the same scenario with both implementations and compares results */
+async function compare(scenario) {
+  const results = [];
+  for (const implementation of implementations) {
+    // results are always sent to the frontend as JSON
+    results.push(JSON.parse(JSON.stringify(await scenario(implementation))));
+  }
+  assert.deepEqual(results[1], results[0]);
+  return results[0];
+}
+
+/**
+ * Replaces values which differ in each run by content of result files.
+ * Info messages are compared separately, JS delays recordset messages, so their mutual order is random.
+ */
+function normalizeSessionMessages(messages) {
+  const normalized = messages
+    .filter(x => x.msgtype != 'stats')
+    .map(({ jslid, durationMs, ...message }) => {
+      if (message.info?.time) message.info = { ...message.info, time: 'time' };
+      if (message.info?.detail) message.info = { ...message.info, detail: { ...message.info.detail, length: 0 } };
+      if (message.msgtype != 'recordset') return message;
+      const content = readJsl(jslid);
+      // user tables are identified by name, temporary tables have different ID in each session
+      for (const column of content[0].columns ?? []) {
+        if ('tableId' in column) column.tableId = !!column.tableId;
+      }
+      return { ...message, content };
+    });
+  return [...normalized.filter(x => x.info), ...normalized.filter(x => !x.info)];
+}
+
+module.exports = {
+  TestProcess,
+  psql,
+  readJsl,
+  implementations,
+  compare,
+  normalizeSessionMessages,
+  mysqlServers,
+  connection,
+  childEnv,
+  root,
+  packageRequire,
+  apiRequire,
+};

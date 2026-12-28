@@ -3,11 +3,7 @@
 //! tokio-postgres is not used, because its `simple_query` does not expose type OID, table OID and
 //! column number of result columns. DbGate needs them, and it needs values in the text format.
 
-use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -15,10 +11,11 @@ use fallible_iterator::FallibleIterator;
 use postgres_protocol::authentication::{md5_hash, sasl};
 use postgres_protocol::message::backend::{DataRowBody, ErrorFields, Message};
 use postgres_protocol::message::frontend;
-use rustls::{ClientConnection, StreamOwned};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Map};
 
-use super::tls::{create_tls_connection, TlsOptions};
+use crate::db::{DbError, DbMessage};
+use crate::net::{is_timeout, Stream};
+use crate::tls::TlsOptions;
 
 const READ_CHUNK: usize = 64 * 1024;
 /// How long a streamed query waits for more data before buffered rows are published.
@@ -44,80 +41,36 @@ pub struct Field {
 }
 
 /// Fields of ErrorResponse or NoticeResponse.
-#[derive(Debug, Clone, Default)]
-pub struct PgMessage {
-    pub fields: Map<String, Value>,
-}
-
-impl PgMessage {
-    fn parse(mut fields: ErrorFields<'_>) -> io::Result<PgMessage> {
-        let mut res = Map::new();
-        while let Some(field) = fields.next()? {
-            // names are the same as in the pg package, notices are passed to frontend
-            let name = match field.type_() {
-                b'S' => "severity",
-                b'C' => "code",
-                b'M' => "message",
-                b'D' => "detail",
-                b'H' => "hint",
-                b'P' => "position",
-                b'p' => "internalPosition",
-                b'q' => "internalQuery",
-                b'W' => "where",
-                b's' => "schema",
-                b't' => "table",
-                b'c' => "column",
-                b'd' => "dataType",
-                b'n' => "constraint",
-                b'F' => "file",
-                b'L' => "line",
-                b'R' => "routine",
-                _ => continue,
-            };
-            res.insert(
-                name.into(),
-                json!(String::from_utf8_lossy(field.value_bytes())),
-            );
-        }
-        Ok(PgMessage { fields: res })
+fn parse_message(mut fields: ErrorFields<'_>) -> io::Result<DbMessage> {
+    let mut res = Map::new();
+    while let Some(field) = fields.next()? {
+        // names are the same as in the pg package, notices are passed to frontend
+        let name = match field.type_() {
+            b'S' => "severity",
+            b'C' => "code",
+            b'M' => "message",
+            b'D' => "detail",
+            b'H' => "hint",
+            b'P' => "position",
+            b'p' => "internalPosition",
+            b'q' => "internalQuery",
+            b'W' => "where",
+            b's' => "schema",
+            b't' => "table",
+            b'c' => "column",
+            b'd' => "dataType",
+            b'n' => "constraint",
+            b'F' => "file",
+            b'L' => "line",
+            b'R' => "routine",
+            _ => continue,
+        };
+        res.insert(
+            name.into(),
+            json!(String::from_utf8_lossy(field.value_bytes())),
+        );
     }
-
-    pub fn from_text(text: &str) -> PgMessage {
-        let mut fields = Map::new();
-        fields.insert("message".into(), json!(text));
-        PgMessage { fields }
-    }
-
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.fields.get(name).and_then(Value::as_str)
-    }
-
-    pub fn message(&self) -> &str {
-        self.get("message").unwrap_or("Unknown PostgreSQL error")
-    }
-}
-
-#[derive(Debug)]
-pub enum PgError {
-    /// Statement failed, connection is still usable.
-    Db(PgMessage),
-    /// Connection is broken.
-    Connection(String),
-}
-
-impl fmt::Display for PgError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PgError::Db(msg) => f.write_str(msg.message()),
-            PgError::Connection(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl From<io::Error> for PgError {
-    fn from(err: io::Error) -> Self {
-        PgError::Connection(err.to_string())
-    }
+    Ok(DbMessage { fields: res })
 }
 
 /// Receives results of a query. There is no way to cancel it, parent process kills this process instead.
@@ -125,67 +78,12 @@ pub trait QueryHandler {
     fn row_description(&mut self, _fields: Vec<Field>) {}
     fn row(&mut self, _row: &DataRowBody) {}
     fn command_complete(&mut self, _tag: &str) {}
-    fn notice(&mut self, _notice: PgMessage) {}
+    fn notice(&mut self, _notice: DbMessage) {}
     /// Called when the server has not sent anything for a while, only if `wants_idle` is true.
     fn idle(&mut self) {}
     fn wants_idle(&self) -> bool {
         false
     }
-}
-
-enum Stream {
-    Tcp(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
-    #[cfg(unix)]
-    Unix(UnixStream),
-}
-
-impl Stream {
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        match self {
-            Stream::Tcp(s) => s.set_read_timeout(timeout),
-            Stream::Tls(s) => s.sock.set_read_timeout(timeout),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.set_read_timeout(timeout),
-        }
-    }
-}
-
-impl Read for Stream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Stream::Tcp(s) => s.read(buf),
-            Stream::Tls(s) => s.read(buf),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.read(buf),
-        }
-    }
-}
-
-impl Write for Stream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Stream::Tcp(s) => s.write(buf),
-            Stream::Tls(s) => s.write(buf),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.write(buf),
-        }
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Stream::Tcp(s) => s.flush(),
-            Stream::Tls(s) => s.flush(),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.flush(),
-        }
-    }
-}
-
-fn is_timeout(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    )
 }
 
 pub struct Client {
@@ -194,59 +92,31 @@ pub struct Client {
     chunk: Vec<u8>,
 }
 
-fn open_stream(options: &ConnectOptions) -> Result<Stream, PgError> {
+fn open_stream(options: &ConnectOptions) -> Result<Stream, DbError> {
     if let Some(directory) = &options.socket_path {
-        #[cfg(unix)]
-        {
-            let path = format!("{directory}/.s.PGSQL.{}", options.port);
-            return UnixStream::connect(&path)
-                .map(Stream::Unix)
-                .map_err(|e| PgError::Connection(format!("connect {path}: {e}")));
-        }
-        #[cfg(not(unix))]
-        return Err(PgError::Connection(format!(
-            "Unix sockets are not supported on this platform: {directory}"
-        )));
+        return Stream::connect_unix(&format!("{directory}/.s.PGSQL.{}", options.port));
     }
-
-    let mut tcp = TcpStream::connect((options.host.as_str(), options.port)).map_err(|e| {
-        let reason = match e.kind() {
-            io::ErrorKind::ConnectionRefused => "ECONNREFUSED".to_string(),
-            io::ErrorKind::TimedOut => "ETIMEDOUT".to_string(),
-            _ => e.to_string(),
-        };
-        PgError::Connection(format!(
-            "connect {reason} {}:{}",
-            options.host, options.port
-        ))
-    })?;
-    tcp.set_nodelay(true)?;
-
+    let mut stream = Stream::connect_tcp(&options.host, options.port, None)?;
     let Some(tls) = &options.tls else {
-        return Ok(Stream::Tcp(tcp));
+        return Ok(stream);
     };
 
     let mut request = BytesMut::new();
     frontend::ssl_request(&mut request);
-    tcp.write_all(&request)?;
+    stream.write_all(&request)?;
     let mut answer = [0u8; 1];
-    tcp.read_exact(&mut answer)?;
+    stream.read_exact(&mut answer)?;
     if answer[0] != b'S' {
-        return Err(PgError::Connection(
+        return Err(DbError::Connection(
             "The server does not support SSL connections".to_string(),
         ));
     }
-    let connection = create_tls_connection(&options.host, tls).map_err(PgError::Connection)?;
-    let mut stream = StreamOwned::new(connection, tcp);
-    // report certificate errors now, not as a failure of the startup message
-    while stream.conn.is_handshaking() {
-        stream.conn.complete_io(&mut stream.sock)?;
-    }
-    Ok(Stream::Tls(Box::new(stream)))
+    stream.start_tls(&options.host, tls)?;
+    Ok(stream)
 }
 
 impl Client {
-    pub fn connect(options: &ConnectOptions) -> Result<Client, PgError> {
+    pub fn connect(options: &ConnectOptions) -> Result<Client, DbError> {
         let mut client = Client {
             stream: open_stream(options)?,
             buf: BytesMut::with_capacity(READ_CHUNK),
@@ -256,7 +126,7 @@ impl Client {
         Ok(client)
     }
 
-    fn startup(&mut self, options: &ConnectOptions) -> Result<(), PgError> {
+    fn startup(&mut self, options: &ConnectOptions) -> Result<(), DbError> {
         let mut out = BytesMut::new();
         frontend::startup_message(
             [
@@ -275,7 +145,7 @@ impl Client {
                 .as_deref()
                 .filter(|x| !x.is_empty())
                 .ok_or_else(|| {
-                    PgError::Connection(
+                    DbError::Connection(
                         "Server requested a password, but it is not set".to_string(),
                     )
                 })
@@ -300,7 +170,7 @@ impl Client {
                 Message::AuthenticationSasl(body) => {
                     let supported = body.mechanisms().any(|m| Ok(m == sasl::SCRAM_SHA_256))?;
                     if !supported {
-                        return Err(PgError::Connection(
+                        return Err(DbError::Connection(
                             "SASL: Only mechanism SCRAM-SHA-256 is currently supported".to_string(),
                         ));
                     }
@@ -327,11 +197,11 @@ impl Client {
                         .finish(body.data())?;
                 }
                 Message::ErrorResponse(body) => {
-                    return Err(PgError::Db(PgMessage::parse(body.fields())?))
+                    return Err(DbError::Db(parse_message(body.fields())?))
                 }
                 Message::ReadyForQuery(_) => return Ok(()),
                 _ => {
-                    return Err(PgError::Connection(
+                    return Err(DbError::Connection(
                         "Authentication method requested by the server is not supported"
                             .to_string(),
                     ))
@@ -346,14 +216,14 @@ impl Client {
     fn read_message(
         &mut self,
         mut handler: Option<&mut dyn QueryHandler>,
-    ) -> Result<Message, PgError> {
+    ) -> Result<Message, DbError> {
         loop {
             if let Some(message) = Message::parse(&mut self.buf)? {
                 return Ok(message);
             }
             match self.stream.read(&mut self.chunk) {
                 Ok(0) => {
-                    return Err(PgError::Connection(
+                    return Err(DbError::Connection(
                         "Connection terminated unexpectedly".to_string(),
                     ))
                 }
@@ -373,11 +243,11 @@ impl Client {
         &mut self,
         sql: &str,
         handler: &mut dyn QueryHandler,
-    ) -> Result<(), PgError> {
+    ) -> Result<(), DbError> {
         let mut out = BytesMut::with_capacity(sql.len() + 16);
         // fails for SQL with zero bytes, nothing was sent, so connection is still usable
         if let Err(err) = frontend::query(sql, &mut out) {
-            return Err(PgError::Db(PgMessage::from_text(&err.to_string())));
+            return Err(DbError::Db(DbMessage::from_text(&err.to_string())));
         }
         self.stream.write_all(&out)?;
 
@@ -392,7 +262,7 @@ impl Client {
         res
     }
 
-    fn process_query_messages(&mut self, handler: &mut dyn QueryHandler) -> Result<(), PgError> {
+    fn process_query_messages(&mut self, handler: &mut dyn QueryHandler) -> Result<(), DbError> {
         let mut error = None;
         loop {
             match self.read_message(Some(&mut *handler))? {
@@ -412,19 +282,19 @@ impl Client {
                 }
                 Message::DataRow(body) => handler.row(&body),
                 Message::CommandComplete(body) => handler.command_complete(body.tag()?),
-                Message::NoticeResponse(body) => handler.notice(PgMessage::parse(body.fields())?),
+                Message::NoticeResponse(body) => handler.notice(parse_message(body.fields())?),
                 Message::CopyInResponse(_) => {
                     let mut out = BytesMut::new();
                     frontend::copy_fail("No source stream defined", &mut out)?;
                     self.stream.write_all(&out)?;
                 }
                 Message::ErrorResponse(body) => {
-                    let message = PgMessage::parse(body.fields())?;
+                    let message = parse_message(body.fields())?;
                     error.get_or_insert(message);
                 }
                 Message::ReadyForQuery(_) => {
                     return match error {
-                        Some(err) => Err(PgError::Db(err)),
+                        Some(err) => Err(DbError::Db(err)),
                         None => Ok(()),
                     }
                 }
@@ -434,11 +304,11 @@ impl Client {
     }
 
     /// Detects a connection closed by the server while no query is running.
-    pub fn check_alive(&mut self) -> Result<(), PgError> {
+    pub fn check_alive(&mut self) -> Result<(), DbError> {
         self.stream
             .set_read_timeout(Some(Duration::from_millis(1)))?;
         let res = match self.stream.read(&mut self.chunk) {
-            Ok(0) => Err(PgError::Connection(
+            Ok(0) => Err(DbError::Connection(
                 "Connection terminated unexpectedly".to_string(),
             )),
             // notices or parameter changes, these are processed with the next query
@@ -454,6 +324,6 @@ impl Client {
     }
 }
 
-fn unexpected_message() -> PgError {
-    PgError::Connection("Unexpected authentication message".to_string())
+fn unexpected_message() -> DbError {
+    DbError::Connection("Unexpected authentication message".to_string())
 }

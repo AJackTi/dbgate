@@ -32,19 +32,22 @@ const NATIVE_DATABASE_MESSAGES = [
   'saveQueryResultData',
 ];
 
+const POSTGRES_ENGINE = 'postgres@dbgate-plugin-postgres';
+const SUPPORTED_ENGINES = [POSTGRES_ENGINE, 'mysql@dbgate-plugin-mysql', 'mariadb@dbgate-plugin-mysql'];
+
 // Messages describing state of the connection. When JS process is only a helper, these are sent from Rust.
 const CONNECTION_STATE_MESSAGES = ['status', 'structure', 'structureTime', 'version', 'ping'];
 
 function isSupportedConnection(processName, connection) {
   return (
-    connection?.engine == 'postgres@dbgate-plugin-postgres' &&
+    SUPPORTED_ENGINES.includes(connection?.engine) &&
     !connection.useDatabaseUrl &&
     connection.authType != 'awsIam' &&
     !connection.sslCertFile &&
     !connection.sslKeyFile &&
     !connection._id?.startsWith('cloud://') &&
     // pg reads SSL configuration from this variable
-    !process.env.PGSSLMODE &&
+    !(connection.engine == POSTGRES_ENGINE && process.env.PGSSLMODE) &&
     // charts are computed from query results in the session process
     !(processName == 'sessionProcess' && isProApp())
   );
@@ -60,6 +63,7 @@ async function resolveConnection(connection, driver) {
   if (!decrypted.port) decrypted.port = String(driver.defaultPort);
   /** @type {any} */
   const resolved = _.pick(decrypted, [
+    'engine',
     'server',
     'port',
     'user',
@@ -68,6 +72,7 @@ async function resolveConnection(connection, driver) {
     'isReadOnly',
     'useSeparateSchemas',
     'defaultIsolationLevel',
+    'enableCleartextPlugin',
   ]);
 
   if (connection.useSshTunnel) {

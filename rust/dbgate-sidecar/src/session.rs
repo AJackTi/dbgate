@@ -6,21 +6,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
-use postgres_protocol::message::backend::DataRowBody;
 use serde_json::{json, Value};
 
-use crate::analyser::ENGINE;
-use crate::connection::{ConnectFailure, Connection, ISOLATION_LEVELS};
+use crate::db::{self, ConnectFailure, DbError, DbMessage, Driver, ResultHandler, Row};
 use crate::ipc;
 use crate::jsl::JslWriter;
-use crate::pg::client::{Field, PgError, PgMessage, QueryHandler};
-use crate::pg::rows::{RowWriter, TypeNames};
 use crate::watchdog::Watchdog;
 
 const ALIVE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 struct Session<'a> {
-    connection: Option<Connection>,
+    connection: Option<Box<dyn Driver>>,
     jsl_directory: PathBuf,
     /// Responses to `enrichColumns` requests
     replies: &'a Receiver<Value>,
@@ -36,8 +32,7 @@ pub fn run(messages: Receiver<Value>, replies: Receiver<Value>, watchdog: Arc<Wa
         let message = match messages.recv_timeout(ALIVE_CHECK_INTERVAL) {
             Ok(message) => message,
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(Err(err)) = session.connection.as_mut().map(|x| x.client.check_alive())
-                {
+                if let Some(Err(err)) = session.connection.as_mut().map(|x| x.check_alive()) {
                     send_error(&err.to_string());
                     std::process::exit(1);
                 }
@@ -57,7 +52,7 @@ pub fn run(messages: Receiver<Value>, replies: Receiver<Value>, watchdog: Arc<Wa
             } else {
                 send_error(&err.to_string());
             }
-            if matches!(err, PgError::Connection(_)) && session.connection.is_some() {
+            if matches!(err, DbError::Connection(_)) && session.connection.is_some() {
                 std::process::exit(1);
             }
         }
@@ -77,7 +72,7 @@ fn now() -> String {
 }
 
 impl Session<'_> {
-    fn handle_message(&mut self, message: &Value) -> Result<(), PgError> {
+    fn handle_message(&mut self, message: &Value) -> Result<(), DbError> {
         let msgtype = message["msgtype"].as_str().unwrap_or_default();
         if msgtype == "connect" {
             return self.connect(message);
@@ -95,7 +90,7 @@ impl Session<'_> {
                 connection.execute(match command {
                     "commitTransaction" => "COMMIT",
                     "rollbackTransaction" => "ROLLBACK",
-                    "beginTransaction" => "BEGIN TRANSACTION",
+                    "beginTransaction" => connection.begin_transaction_sql(),
                     _ => "",
                 })?;
                 ipc::send(json!({ "msgtype": "done", "controlCommand": command }));
@@ -103,10 +98,11 @@ impl Session<'_> {
             }
             "setIsolationLevel" => {
                 let level = message["level"].as_str().unwrap_or_default();
-                if !ISOLATION_LEVELS.contains(&level) {
+                let levels = connection.isolation_levels();
+                if !levels.contains(&level) {
                     send_error(&format!(
                         "Isolation level \"{level}\" is not supported by this driver. Supported levels: {}",
-                        ISOLATION_LEVELS.join(", ")
+                        levels.join(", ")
                     ));
                     ipc::send(json!({ "msgtype": "done", "skipFinishedMessage": true }));
                     return Ok(());
@@ -136,9 +132,9 @@ impl Session<'_> {
         }
     }
 
-    fn connect(&mut self, message: &Value) -> Result<(), PgError> {
+    fn connect(&mut self, message: &Value) -> Result<(), DbError> {
         self.jsl_directory = PathBuf::from(message["jslDirectory"].as_str().unwrap_or_default());
-        match Connection::open(&message["connection"]) {
+        match db::open(&message["connection"]) {
             Ok(connection) => {
                 self.connection = Some(connection);
                 Ok(())
@@ -151,31 +147,42 @@ impl Session<'_> {
         }
     }
 
-    fn execute_query(&mut self, message: &Value) -> Result<(), PgError> {
+    fn execute_query(&mut self, message: &Value) -> Result<(), DbError> {
         let connection = self.connection.as_mut().expect("checked by the caller");
         let mut result_index = 0;
         for item in message["sqlItems"].as_array().into_iter().flatten() {
             let sql = item["text"].as_str().unwrap_or_default();
             let mut handler = StreamHandler {
                 sql,
+                engine: connection.engine(),
                 jsl_directory: &self.jsl_directory,
-                type_names: &connection.type_names,
                 replies: self.replies,
                 limit_rows: message["limitRows"].as_u64().filter(|x| *x > 0),
                 result_index: &mut result_index,
-                fields: vec![],
                 current: None,
-                was_header: false,
-                command: None,
                 line: vec![],
                 error: None,
             };
-            let res = connection.client.simple_query(sql, &mut handler);
-            let is_ok = handler.finish(&res, item["startLine"].as_u64());
-            if let Err(PgError::Connection(_)) = res {
+            let res = connection.stream(sql, &mut handler);
+            handler.close_recordset();
+            if let Err(err) = &res {
+                let line = connection
+                    .error_line(sql, err)
+                    .and_then(|line| Some(item["startLine"].as_u64()? + line));
+                send_info(json!({
+                    "message": err.to_string(),
+                    "line": line,
+                    "time": now(),
+                    "severity": "error",
+                }));
+            }
+            if let Some(error) = &handler.error {
+                send_error(error);
+            }
+            if let Err(DbError::Connection(_)) = res {
                 std::process::exit(1);
             }
-            if !is_ok {
+            if res.is_err() || handler.error.is_some() {
                 break;
             }
         }
@@ -188,16 +195,13 @@ impl Session<'_> {
     }
 
     /// Stores result into a file with an ID which was created by the parent process.
-    fn execute_reader(&mut self, message: &Value) -> Result<(), PgError> {
+    fn execute_reader(&mut self, message: &Value) -> Result<(), DbError> {
         let connection = self.connection.as_mut().expect("checked by the caller");
         let file_content;
         let sql = match message["fileName"].as_str() {
             Some(file_name) => {
-                file_content = std::fs::read_to_string(file_name).map_err(|e| {
-                    PgError::Db(PgMessage::from_text(&format!(
-                        "Cannot read {file_name}: {e}"
-                    )))
-                })?;
+                file_content = std::fs::read_to_string(file_name)
+                    .map_err(|e| DbError::from_text(&format!("Cannot read {file_name}: {e}")))?;
                 file_content.as_str()
             }
             None => message["sql"].as_str().unwrap_or_default(),
@@ -205,28 +209,32 @@ impl Session<'_> {
         let jslid = message["jslid"].as_str().unwrap_or_default();
         let mut handler = ReaderHandler {
             jslid,
+            engine: connection.engine(),
             jsl_directory: &self.jsl_directory,
-            type_names: &connection.type_names,
             writer: None,
             line: vec![],
             error: None,
         };
-        let res = connection.client.simple_query(sql, &mut handler);
+        let res = connection.read(sql, &mut handler);
         if let Err(err) = &res {
             ipc::log(
                 "error",
                 &format!("DBGM-00000 Error in session reader: {err}"),
             );
+            // the postgres driver only ends the file
+            if connection.reports_reader_errors() && handler.error.is_none() {
+                handler.error = Some(err.to_string());
+            }
         }
         if let Some(error) = handler.error {
             send_info(json!({ "message": error, "severity": "error", "time": now() }));
         }
-        if let Some((_, writer)) = handler.writer {
+        if let Some(writer) = handler.writer {
             writer.close()?;
         }
         ipc::send(json!({ "msgtype": "done" }));
         match res {
-            Err(err @ PgError::Connection(_)) => Err(err),
+            Err(err @ DbError::Connection(_)) => Err(err),
             _ => Ok(()),
         }
     }
@@ -243,31 +251,37 @@ fn enrich_columns(replies: &Receiver<Value>, sql: &str, columns: Value) -> Value
 
 struct StreamHandler<'a> {
     sql: &'a str,
+    engine: &'static str,
     jsl_directory: &'a Path,
-    type_names: &'a TypeNames,
     replies: &'a Receiver<Value>,
     limit_rows: Option<u64>,
     result_index: &'a mut u64,
-    fields: Vec<Field>,
-    current: Option<(RowWriter, JslWriter)>,
-    was_header: bool,
-    command: Option<(String, Option<u64>)>,
+    current: Option<JslWriter>,
     line: Vec<u8>,
     /// Failure of writing to disk
     error: Option<String>,
 }
 
 impl StreamHandler<'_> {
-    fn open_recordset(&mut self, include_engine: bool) {
-        self.was_header = true;
-        if self.fields.is_empty() {
+    fn close_recordset(&mut self) {
+        if let Some(writer) = self.current.take() {
+            if let Err(err) = writer.close() {
+                self.error = Some(err.to_string());
+            }
+        }
+    }
+}
+
+impl ResultHandler for StreamHandler<'_> {
+    fn recordset(&mut self, columns: &Value, include_engine: bool) {
+        self.close_recordset();
+        if self.error.is_some() {
             return;
         }
-        let row_writer = RowWriter::new(&self.fields, self.type_names);
-        let columns = enrich_columns(self.replies, self.sql, row_writer.columns.clone());
+        let columns = enrich_columns(self.replies, self.sql, columns.clone());
         let mut header = json!({ "columns": columns, "__isStreamHeader": true });
         if include_engine {
-            header["engine"] = json!(ENGINE);
+            header["engine"] = json!(self.engine);
         }
         let jslid = uuid::Uuid::new_v4().to_string();
         match JslWriter::create(self.jsl_directory, jslid.clone(), &header) {
@@ -278,89 +292,14 @@ impl StreamHandler<'_> {
                     "resultIndex": *self.result_index,
                 }));
                 *self.result_index += 1;
-                self.current = Some((row_writer, writer));
+                self.current = Some(writer);
             }
             Err(err) => self.error = Some(err.to_string()),
         }
     }
 
-    fn close_recordset(&mut self) {
-        if let Some((_, writer)) = self.current.take() {
-            if let Err(err) = writer.close() {
-                self.error = Some(err.to_string());
-            }
-        }
-    }
-
-    /// Returns false when execution of the script should be stopped.
-    fn finish(mut self, res: &Result<(), PgError>, start_line: Option<u64>) -> bool {
-        match res {
-            Ok(()) => {
-                if let Some((command, Some(row_count))) = &self.command {
-                    if command != "SELECT" {
-                        send_info(json!({
-                            "message": format!("{row_count} rows affected"),
-                            "time": now(),
-                            "severity": "info",
-                            "rowsAffected": row_count,
-                        }));
-                    }
-                }
-                if !self.was_header {
-                    self.open_recordset(false);
-                }
-            }
-            Err(err) => {
-                let position = match err {
-                    PgError::Db(message) => message
-                        .get("position")
-                        .and_then(|x| x.parse::<usize>().ok()),
-                    PgError::Connection(_) => None,
-                };
-                let line = position.map(|position| {
-                    let lines = self
-                        .sql
-                        .chars()
-                        .take(position)
-                        .filter(|c| *c == '\n')
-                        .count() as u64;
-                    start_line.map(|x| x + lines)
-                });
-                send_info(json!({
-                    "message": err.to_string(),
-                    "line": line,
-                    "time": now(),
-                    "severity": "error",
-                }));
-            }
-        }
-        self.close_recordset();
-        if let Some(error) = &self.error {
-            send_error(error);
-        }
-        res.is_ok() && self.error.is_none()
-    }
-}
-
-/// `INSERT 0 5` => (INSERT, 5)
-fn parse_command_tag(tag: &str) -> (String, Option<u64>) {
-    let mut parts = tag.split(' ');
-    let command = parts.next().unwrap_or_default().to_string();
-    let first = parts.next().and_then(|x| x.parse().ok());
-    let second = parts.next().and_then(|x| x.parse().ok());
-    (command, first.and(second).or(first))
-}
-
-impl QueryHandler for StreamHandler<'_> {
-    fn row_description(&mut self, fields: Vec<Field>) {
-        self.fields = fields;
-    }
-
-    fn row(&mut self, row: &DataRowBody) {
-        if !self.was_header {
-            self.open_recordset(true);
-        }
-        let Some((row_writer, jsl)) = &mut self.current else {
+    fn row(&mut self, row: &dyn Row) {
+        let Some(jsl) = &mut self.current else {
             return;
         };
         if self
@@ -375,20 +314,22 @@ impl QueryHandler for StreamHandler<'_> {
             // query is cancelled by closing the connection, the same way as in JS
             std::process::exit(0);
         }
-        self.line.clear();
-        row_writer.write(&mut self.line, row);
-        self.line.push(b'\n');
-        if let Err(err) = jsl.write_row(&self.line) {
+        if let Err(err) = write_row(jsl, &mut self.line, row) {
             self.error = Some(err.to_string());
             self.current = None;
         }
     }
 
-    fn command_complete(&mut self, tag: &str) {
-        self.command = Some(parse_command_tag(tag));
+    fn rows_affected(&mut self, count: u64) {
+        send_info(json!({
+            "message": format!("{count} rows affected"),
+            "time": now(),
+            "severity": "info",
+            "rowsAffected": count,
+        }));
     }
 
-    fn notice(&mut self, notice: PgMessage) {
+    fn notice(&mut self, notice: DbMessage) {
         let mut detail = notice.fields.clone();
         detail.insert("name".into(), json!("notice"));
         let mut info = json!({
@@ -403,88 +344,58 @@ impl QueryHandler for StreamHandler<'_> {
         send_info(info);
     }
 
-    fn wants_idle(&self) -> bool {
-        true
+    fn database_changed(&mut self, name: &str) {
+        ipc::send(json!({ "msgtype": "changedCurrentDatabase", "database": name }));
     }
 
     fn idle(&mut self) {
-        if let Some((_, jsl)) = &mut self.current {
-            if let Err(err) = jsl.publish() {
-                self.error = Some(err.to_string());
-            }
+        if let Some(Err(err)) = self.current.as_mut().map(JslWriter::publish) {
+            self.error = Some(err.to_string());
         }
     }
+}
+
+fn write_row(jsl: &mut JslWriter, line: &mut Vec<u8>, row: &dyn Row) -> std::io::Result<()> {
+    line.clear();
+    row.write_json(line);
+    line.push(b'\n');
+    jsl.write_row(line)
 }
 
 struct ReaderHandler<'a> {
     jslid: &'a str,
+    engine: &'static str,
     jsl_directory: &'a Path,
-    type_names: &'a TypeNames,
-    writer: Option<(RowWriter, JslWriter)>,
+    writer: Option<JslWriter>,
     line: Vec<u8>,
     error: Option<String>,
 }
 
-impl QueryHandler for ReaderHandler<'_> {
-    fn row_description(&mut self, fields: Vec<Field>) {
-        if self.writer.is_some() || self.error.is_some() {
-            return;
-        }
-        let row_writer = RowWriter::new(&fields, self.type_names);
-        let header =
-            json!({ "__isStreamHeader": true, "engine": ENGINE, "columns": row_writer.columns });
+impl ResultHandler for ReaderHandler<'_> {
+    fn recordset(&mut self, columns: &Value, _include_engine: bool) {
+        let header = json!({ "__isStreamHeader": true, "engine": self.engine, "columns": columns });
         match JslWriter::create(self.jsl_directory, self.jslid.to_string(), &header) {
             Ok(writer) => {
                 ipc::send(json!({ "msgtype": "initializeFile", "jslid": self.jslid }));
-                self.writer = Some((row_writer, writer));
+                self.writer = Some(writer);
             }
             Err(err) => self.error = Some(err.to_string()),
         }
     }
 
-    fn row(&mut self, row: &DataRowBody) {
-        let Some((row_writer, jsl)) = &mut self.writer else {
+    fn row(&mut self, row: &dyn Row) {
+        let Some(jsl) = &mut self.writer else {
             return;
         };
-        self.line.clear();
-        row_writer.write(&mut self.line, row);
-        self.line.push(b'\n');
-        if let Err(err) = jsl.write_row(&self.line) {
+        if let Err(err) = write_row(jsl, &mut self.line, row) {
             self.error = Some(err.to_string());
             self.writer = None;
         }
     }
 
-    fn wants_idle(&self) -> bool {
-        true
-    }
-
     fn idle(&mut self) {
-        if let Some((_, jsl)) = &mut self.writer {
-            if let Err(err) = jsl.publish() {
-                self.error = Some(err.to_string());
-            }
+        if let Some(Err(err)) = self.writer.as_mut().map(JslWriter::publish) {
+            self.error = Some(err.to_string());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_command_tag;
-
-    #[test]
-    fn command_tags() {
-        assert_eq!(
-            parse_command_tag("INSERT 0 5"),
-            ("INSERT".to_string(), Some(5))
-        );
-        assert_eq!(
-            parse_command_tag("UPDATE 3"),
-            ("UPDATE".to_string(), Some(3))
-        );
-        assert_eq!(
-            parse_command_tag("CREATE TABLE"),
-            ("CREATE".to_string(), None)
-        );
     }
 }
