@@ -1,6 +1,7 @@
 //! Rows of a sheet in XLSX file. The rest of the file is created by the `xlsx` library in the parent process, after all
 //! sheets are finished. The target is a temporary file, so copying can be refused at any time.
 
+use std::collections::hash_map::{Entry, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
@@ -13,7 +14,8 @@ use crate::copy::json::{
 };
 use crate::copy::writers::{WriteResult, Writer};
 use crate::copy::{CopyError, Parent};
-use crate::rows::{DATE_MARK, OBJECT_MARK};
+use crate::mssql::js_values::date_number;
+use crate::rows::{write_js_number, DATE_MARK, OBJECT_MARK};
 
 const MAX_ROWS: u64 = 1_048_576;
 const MAX_COLUMNS: usize = 16_384;
@@ -23,6 +25,63 @@ const MAX_TEXT_LENGTH: usize = 32767;
 const MAX_SIZE: u64 = 0xe000_0000;
 /// Bigger numbers would lose digits in Excel.
 const MAX_SAFE_BIGINT: u64 = 999_999_999_999_999;
+
+const MINUTE: i64 = 60_000;
+const DAY: i64 = 24 * 60 * MINUTE;
+/// Length of intervals and their count in one request. The offset is looked up in shorter intervals, when it is changed
+/// inside of the longer one.
+const OFFSET_LEVELS: [(i64, i64); 2] = [(DAY, 400), (15 * MINUTE, 96)];
+
+/// Converts dates to numbers in the same way as the `xlsx` library, it depends on the time zone of the JS engine. This
+/// process can have other data about time zones, eg. on Windows.
+#[derive(Default)]
+struct DateConverter {
+    epoch: Option<i64>,
+    /// Offsets in minutes at the bounds of intervals, by the level and the index of the request
+    offsets: HashMap<(usize, i64), Vec<i64>>,
+}
+
+impl DateConverter {
+    fn offset(&mut self, parent: &mut Parent, time: i64) -> Result<i64, CopyError> {
+        let mut request = |times: &[i64]| -> Result<Vec<i64>, CopyError> {
+            let locals = parent.convert_locals(times)?;
+            Ok(locals.iter().map(|x| x.offset_minutes.into()).collect())
+        };
+        for (level, (length, count)) in OFFSET_LEVELS.into_iter().enumerate() {
+            let interval = time.div_euclid(length);
+            let block = interval.div_euclid(count);
+            let offsets = match self.offsets.entry((level, block)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let bounds = (0..=count).map(|x| (block * count + x) * length);
+                    entry.insert(request(&bounds.collect::<Vec<i64>>())?)
+                }
+            };
+            let index = interval.rem_euclid(count) as usize;
+            if offsets[index] == offsets[index + 1] {
+                return Ok(offsets[index]);
+            }
+        }
+        Ok(request(&[time])?[0])
+    }
+
+    /// Port of `datenum`
+    fn convert(&mut self, parent: &mut Parent, token: &[u8]) -> Result<Cell, CopyError> {
+        let time =
+            date_number(token).ok_or_else(|| unsupported("invalid date in XLSX cell"))? as i64;
+        let epoch = match self.epoch {
+            Some(epoch) => epoch,
+            None => *self.epoch.insert(parent.excel_epoch()?),
+        };
+        let offset = self.offset(parent, time)?;
+        let mut text = vec![];
+        write_js_number(
+            &mut text,
+            (time + offset * MINUTE - epoch) as f64 / DAY as f64,
+        );
+        Ok(Cell::Date(text))
+    }
+}
 
 pub struct XlsxWriter<'a> {
     file: BufWriter<File>,
@@ -38,6 +97,7 @@ pub struct XlsxWriter<'a> {
     cells: Vec<u8>,
     line: Vec<u8>,
     checksum: u32,
+    dates: DateConverter,
 }
 
 fn column_reference(index: usize) -> String {
@@ -76,6 +136,7 @@ enum Cell {
     Missing,
     Null,
     Number(String),
+    Date(Vec<u8>),
     Boolean(bool),
     Text(String),
 }
@@ -89,7 +150,6 @@ fn cell(token: &[u8]) -> Result<Cell, CopyError> {
         b'f' => Cell::Boolean(false),
         b'{' => return object_cell(token),
         b'[' | OBJECT_MARK => Cell::Text(value_text(token).into_owned()),
-        DATE_MARK => return Err(unsupported("date in XLSX cell")),
         _ if token == UNDEFINED => Cell::Missing,
         _ => Cell::Number(text()),
     })
@@ -144,6 +204,7 @@ impl<'a> XlsxWriter<'a> {
             cells: vec![],
             line: vec![],
             checksum: 0,
+            dates: DateConverter::default(),
         }
     }
 
@@ -152,6 +213,8 @@ impl<'a> XlsxWriter<'a> {
         let (content, kind) = match value {
             Cell::Missing | Cell::Null => return Ok(()),
             Cell::Number(text) => (text.into_bytes(), ""),
+            // the only format besides the general one
+            Cell::Date(text) => (text, " s=\"1\""),
             Cell::Boolean(value) => (vec![b'0' + u8::from(value)], " t=\"b\""),
             Cell::Text(text) => {
                 if text.len() > MAX_TEXT_LENGTH && text.encode_utf16().count() > MAX_TEXT_LENGTH {
@@ -238,9 +301,13 @@ impl Writer for XlsxWriter<'_> {
 
     fn row(&mut self, row: &[u8]) -> WriteResult {
         self.fields.read(row);
-        let values = self.columns.iter().enumerate().map(|(index, column)| {
+        let columns = self.columns.iter().enumerate();
+        let values = columns.map(|(index, column)| {
             let value = self.fields.get(row, &column.0, index);
-            cell(value.unwrap_or(UNDEFINED))
+            match value.unwrap_or(UNDEFINED) {
+                date @ [DATE_MARK, ..] => self.dates.convert(self.parent, date),
+                value => cell(value),
+            }
         });
         let values = values.collect::<Result<_, _>>()?;
         self.write_values(values)
@@ -267,7 +334,11 @@ impl Writer for XlsxWriter<'_> {
     }
 
     fn result(&self) -> Option<Value> {
-        Some(json!({ "checksum": self.checksum, "size": self.size }))
+        Some(json!({
+            "checksum": self.checksum,
+            "size": self.size,
+            "hasDates": self.dates.epoch.is_some(),
+        }))
     }
 }
 

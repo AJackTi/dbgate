@@ -106,7 +106,8 @@ fn to_text(token: &[u8]) -> Cow<'_, str> {
     }
 }
 
-fn date_number(token: &[u8]) -> Option<f64> {
+/// Date.getTime() of a token with `DATE_MARK`
+pub fn date_number(token: &[u8]) -> Option<f64> {
     let token = token.strip_prefix(&[DATE_MARK])?;
     Some(parse_iso_date(&unescape(token))? as f64)
 }

@@ -112,7 +112,7 @@ async function writer({ fileName, sheetName }) {
       return frame;
     },
     onResult: (result) => {
-      const sheet = nativeSheets.createEmptySheet();
+      const sheet = nativeSheets.createEmptySheet(result);
       appendSheet({ fileName, sheetName }, sheet);
       writtenSheets[fileName] ??= new Map();
       writtenSheets[fileName].set(sheet, { ...frame, ...result, dataFile });

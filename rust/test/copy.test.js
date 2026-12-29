@@ -27,6 +27,7 @@ class Runner {
       ...extraEnv,
       WORKSPACE_DIR: file(`workspace-${name}`),
       ALLOW_CONNECTION_FROM_ENV_VARIABLES: '1',
+      TEST_PLUGINS: 'excel',
     };
     fs.mkdirSync(env.WORKSPACE_DIR);
     if (implementation == 'js') delete env.DBGATE_RUST_SIDECAR;
@@ -644,6 +645,8 @@ function testMssql({ connection, tableReader, compareTables }) {
   test('values of all types', () => compareMssqlValues(compareTables, runners));
 
   test('dates in other time zones', async () => {
+    const dateQuery = `SELECT c_date, c_time, c_time0, c_datetime, c_smalldatetime, c_datetime2, c_datetime23, c_offset
+      FROM all_types`;
     for (const TZ of ['America/New_York', 'Europe/Berlin', 'Asia/Kolkata']) {
       const name = TZ.replace('/', '-');
       // time zones are not always installed, dates are then converted in JS
@@ -667,14 +670,19 @@ function testMssql({ connection, tableReader, compareTables }) {
           ['csv.writer', {}],
           ['sqlDataWriter', {}],
           ['jsonLinesWriter', {}],
+          ['excel.writer', { sheetName: 'S' }],
         ]) {
+          const isExcel = fileWriter[0] == 'excel.writer';
+          // other columns have too long texts for Excel
+          const reader = isExcel ? ['queryReader', { connection, query: dateQuery }] : tableReader('all_types');
           const contents = [];
           for (const runner of [js, rust]) {
-            const fileName = file('zone.txt');
-            const writer = [fileWriter[0], { fileName }];
-            const { error } = await runner.run({ reader: tableReader('all_types'), writer });
+            const fileName = file(isExcel ? 'zone.xlsx' : 'zone.txt');
+            const writer = [fileWriter[0], { fileName, ...fileWriter[1] }];
+            const { error, sidecars, refusals } = await runner.run({ reader, writer });
             assert.equal(error, null);
-            contents.push(fs.readFileSync(fileName, 'utf-8'));
+            assert.deepEqual([sidecars, refusals], [runner == js ? 0 : 1, 0]);
+            contents.push(fs.readFileSync(fileName, 'latin1'));
           }
           assert.equal(contents[1], contents[0]);
         }

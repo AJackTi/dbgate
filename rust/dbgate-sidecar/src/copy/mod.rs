@@ -136,7 +136,7 @@ impl Parent {
         Ok(values)
     }
 
-    fn convert_locals(&mut self, times: &[i64]) -> Result<Vec<LocalInfo>, CopyError> {
+    pub fn convert_locals(&mut self, times: &[i64]) -> Result<Vec<LocalInfo>, CopyError> {
         let reply = self.request(json!({ "msgtype": "copyConvertDates", "locals": times }))?;
         let locals = reply["locals"].as_array().map_or(&[][..], Vec::as_slice);
         if locals.len() != times.len() {
@@ -147,6 +147,15 @@ impl Parent {
             year: x[1].as_i64().unwrap_or(0) as i32,
         };
         Ok(locals.iter().map(parse).collect())
+    }
+
+    /// Beginning of dates in Excel, reduced by its offset from UTC rounded to minutes
+    pub fn excel_epoch(&mut self) -> Result<i64, CopyError> {
+        let reply = self.request(json!({ "msgtype": "copyConvertDates" }))?;
+        let epoch = reply["excelEpoch"].as_f64();
+        let epoch =
+            epoch.ok_or_else(|| CopyError::text("DBGM-00000 Invalid conversion of dates"))?;
+        Ok(epoch as i64)
     }
 
     pub fn prepare(&mut self, header: &Value) -> Result<Value, CopyError> {

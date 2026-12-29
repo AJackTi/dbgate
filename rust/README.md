@@ -89,7 +89,7 @@ its time zone.
 
 File formats are in `src/copy/formats`. Unusual files are refused before anything is written and JS is used. The sidecar writes
 only rows of an XLSX sheet to a temporary file; the `xlsx` library creates the rest of the workbook, which is joined when the
-script finishes.
+script finishes. Dates are written in the time zone of the JS engine, its offsets are requested from the parent process.
 
 ## Data grid files
 

@@ -199,9 +199,11 @@ function getDocumentRequest({ connection, sql, query }) {
   return request ? JSON.stringify(request) : null;
 }
 
-/** Conversions of values for SQL Server, which depend on the JS engine and its time zone */
+/** Conversions of dates for SQL Server and Excel, which depend on the JS engine and its time zone */
 function convertDates({ times = [], texts = [], locals = [] }) {
+  const excelStart = new Date(1899, 11, 30);
   return {
+    excelEpoch: excelStart.getTime() - excelStart.getTimezoneOffset() * 60000,
     times: times.map(x => Date.parse(x)),
     texts: texts.map(x => new Date(x).toString()),
     locals: locals.map(x => [-new Date(x).getTimezoneOffset(), new Date(x).getFullYear()]),

@@ -32,7 +32,11 @@ function removeDataFile(fileName) {
   dataFiles.delete(fileName);
 }
 
-const createEmptySheet = () => ({ '!ref': 'A1' });
+/** The cell with a date adds the format of dates to styles of the workbook */
+const createEmptySheet = ({ hasDates = false } = {}) => ({
+  '!ref': 'A1',
+  ...(hasDates && { A1: { t: 'n', v: 0, z: xlsx.SSF.get_table()[14] } }),
+});
 const writeWorkbook = (workbook) => xlsx.write(workbook, { type: 'buffer', bookType: 'xlsx' });
 
 /** Entries of ZIP file created by the xlsx library */

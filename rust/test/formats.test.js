@@ -17,13 +17,14 @@ const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dbgate-formats-'));
 const file = name => path.join(directory, name);
 
 class Runner {
-  constructor(implementation) {
+  constructor(implementation, name = implementation, extraEnv = {}) {
     const env = {
       ...childEnv,
-      WORKSPACE_DIR: file(`workspace-${implementation}`),
-      TMPDIR: file(`tmp-${implementation}`),
+      WORKSPACE_DIR: file(`workspace-${name}`),
+      TMPDIR: file(`tmp-${name}`),
       ALLOW_CONNECTION_FROM_ENV_VARIABLES: '1',
       TEST_PLUGINS: 'xml,dbf,excel',
+      ...extraEnv,
     };
     fs.mkdirSync(env.WORKSPACE_DIR, { recursive: true });
     fs.mkdirSync(env.TMPDIR, { recursive: true });
@@ -93,15 +94,15 @@ const getSummary = messages => ({
 
 let lastDirectory = 0;
 /** Runs the job by both implementations. `%` in names of files is replaced by a directory of the implementation. */
-async function compare(job, extension, { sidecars = 1, refusals = 0, checkMessages = true } = {}) {
-  lastDirectory += 1;
+async function compare(job, extension, { sidecars = 1, refusals = 0, checkMessages = true, pair = runners } = {}) {
+  const id = ++lastDirectory;
   const run = async name => {
-    const target = file(`${name}-${lastDirectory}`);
+    const target = file(`${name}-${id}`);
     fs.mkdirSync(target);
     const fileName = path.join(target, `output.${extension}`);
     const addFile = ([functionName, props]) => [functionName, { fileName, ...props }];
     const more = job.more?.map(x => ({ ...x, writer: addFile(x.writer) }));
-    const result = await runners[name].run({ options, ...job, more, writer: addFile(job.writer) });
+    const result = await pair[name].run({ options, ...job, more, writer: addFile(job.writer) });
     return { result, content: fs.existsSync(fileName) ? fs.readFileSync(fileName) : null };
   };
   const [js, rust] = await Promise.all([run('js'), run('rust')]);
@@ -123,8 +124,8 @@ async function compare(job, extension, { sidecars = 1, refusals = 0, checkMessag
   if (!js.content?.equals(rust.content ?? Buffer.alloc(0))) {
     assert.equal(rust.content?.toString(), js.content?.toString());
   }
-  fs.rmSync(file(`js-${lastDirectory}`), { recursive: true });
-  fs.rmSync(file(`rust-${lastDirectory}`), { recursive: true });
+  fs.rmSync(file(`js-${id}`), { recursive: true });
+  fs.rmSync(file(`rust-${id}`), { recursive: true });
   return { content: js.content, text: js.content?.toString() };
 }
 
@@ -641,6 +642,50 @@ describe('XLSX writer', () => {
     const { content } = await write(jsonLines([columnHeader(['id']), ...values.map(id => ({ id }))]));
     const sheet = xlsx.read(content).Sheets['My sheet'];
     values.forEach((x, index) => assert.equal(sheet[`A${index + 2}`].v, JSON.stringify(x)));
+  });
+
+  test('dates', async () => {
+    const MINUTE = 60000;
+    const DAY = 24 * 60 * MINUTE;
+    const times = [
+      // years 1840-2140
+      ...Array.from({ length: 1100 }, (_, x) => -47400 * DAY + x * (100 * DAY + 61 * MINUTE)),
+      // changes of daylight saving time in 2024
+      ...['2024-03-10', '2024-03-31', '2024-10-27', '2024-11-03'].flatMap(x =>
+        Array.from({ length: 200 }, (_, index) => Date.parse(x) - DAY / 4 + index * 11 * MINUTE)
+      ),
+    ];
+    const records = [...times.map(x => ({ ID: x / MINUTE, TIME: new Date(x) })), { ID: 1, TIME: null }];
+    const fields = [
+      { name: 'ID', type: 'N', size: 12 },
+      { name: 'TIME', type: 'T', size: 8 },
+    ];
+    const fileName = file('dates.dbf');
+    await (await DBFFile.create(fileName, fields)).appendRecords(records);
+    const reader = ['dbf.reader', { fileName }];
+    const noDates = writeFile('no-dates.jsonl', jsonLines([columnHeader(['id']), { id: 1 }]));
+    const more = [{ reader: ['jsonLinesReader', { fileName: noDates }], writer: ['excel.writer', { sheetName: 'x' }] }];
+    const zones = [
+      'UTC',
+      'America/New_York',
+      'Europe/Dublin',
+      'Asia/Kolkata',
+      'Asia/Ho_Chi_Minh',
+      'Australia/Lord_Howe',
+    ];
+    await Promise.all(
+      zones.map(async TZ => {
+        const name = TZ.replace('/', '-');
+        const pair = Object.fromEntries(['js', 'rust'].map(x => [x, new Runner(x, `${x}-${name}`, { TZ })]));
+        const job = { reader, writer: ['excel.writer', { sheetName: 'S' }], more };
+        const { content } = await compare(job, 'xlsx', { sidecars: 2, pair });
+        const sheet = xlsx.read(content, { cellNF: true }).Sheets.S;
+        assert.equal(sheet.B2.t, 'n');
+        assert.equal(sheet.B2.z, 'm/d/yy');
+        Object.values(pair).forEach(x => x.child.disconnect());
+        await Promise.all(Object.values(pair).map(x => x.exited));
+      })
+    );
   });
 
   test('JS implementation is used for the rest', async () => {
